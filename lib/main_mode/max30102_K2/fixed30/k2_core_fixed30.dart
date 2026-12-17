@@ -20,11 +20,16 @@
 // 空轉 / 沉澱 / 右緣 是**資料量**的要求(濾波器前後文),照樣數筆數;
 // 倒數 30 秒與「滿 28 秒」用**真實時鐘**(從倒數開始那一刻起算,見 [clockMs])。
 //
+// AGC(0.0.0.12,config.agcEnabled 開著才有):插在空轉與沉澱之間 ——
+//   空轉 → AGC(最多 agcTimeoutMs,真實時鐘)→ 鎖定 → 沉澱 → 倒數。
+//   AGC 期間的樣本不進緩衝;鎖定的那一批也不收。時限內沒鎖定 → aborted(agcFailed)。
+//   詳見 k2_agc.dart 與 aidocs/plan/agc計畫.md。
+//
 // 狀態([K2Phase]):
-//   waiting   ── 沒手指,或空轉 / 沉澱中
+//   waiting   ── 沒手指,或空轉 / AGC / 沉澱中
 //   measuring ── 倒數中(只算線、交波形)
 //   done      ── 已出結果
-//   aborted   ── 倒數未滿 [earlyStopMs] 手指就離開
+//   aborted   ── 倒數未滿 [earlyStopMs] 手指就離開,或 AGC 失敗
 //   done / aborted 都**鎖到 [reset]**(= server 收到 init):期間資料一筆都不進量測,
 //   手指拿開再放上也不會開始新的量測(只更新 fingerPresent)。
 //
@@ -44,6 +49,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../k2_agc.dart';
 import '../k2_algorithm.dart';
 import '../k2_beatseries.dart';
 import '../k2_config.dart';
@@ -57,7 +63,13 @@ import '../realtime/k2_core.dart' show K2ChannelOrient, K2Compute, K2FeedResult;
 enum K2Phase { waiting, measuring, done, aborted }
 
 /// 中止原因(對外的 `abortReason` 欄位,取 `.name`)。
-enum K2AbortReason { fingerRemoved }
+enum K2AbortReason {
+  /// 倒數未滿 28 秒手指就離開。
+  fingerRemoved,
+
+  /// AGC 時限內沒把 DC 調到目標帶(0.0.0.12)。哪一路沒過看 `agc.failReason`。
+  agcFailed,
+}
 
 /// 一次量測的結果。
 class K2Fixed30Result {
@@ -128,7 +140,29 @@ class Max30102K2Fixed30 {
         clockMs = clockMs ?? _stopwatchClock() {
     Max30102SettingLimits.enforce(this.config);
     _noFingerBatches = this.config.fingerOffBatches; // 開機 = 沒手指(同即時版)
+    _agc = Max30102Agc(config: this.config, clockMs: this.clockMs);
   }
+
+  // ── AGC(LED 電流自動調整,0.0.0.12)──────────────────────────────────
+
+  /// AGC 狀態機(本核心主控)。App 的即時核心跟隨這一份(見 `Max30102K2.followAgc`)。
+  Max30102Agc get agc => _agc;
+  late final Max30102Agc _agc;
+
+  /// 這次量測在 AGC 階段丟掉的筆數。手指離開 / 清除時歸零。
+  int get agcSamples => _agcSamples;
+  int _agcSamples = 0;
+
+  /// 鎖定後該不該讀回 LED 暫存器(韌體自救偵測)。回傳要讀的暫存器;null = 還不用。
+  /// 只在量測進行中(沉澱 / 倒數)讀;出結果或中止之後不讀。
+  int? agcReadbackDue() => (_agc.enabled &&
+          (_phase == K2Phase.waiting || _phase == K2Phase.measuring))
+      ? _agc.readbackDue()
+      : null;
+
+  /// READ_REG 的回覆。與鎖定值不符 → 回傳要補寫的(呼叫端照樣送出)。
+  List<K2LedWrite> agcOnReadback(int reg, int value) =>
+      _agc.onReadback(reg, value);
 
   static int Function() _stopwatchClock() {
     final sw = Stopwatch()..start();
@@ -245,7 +279,13 @@ class Max30102K2Fixed30 {
     for (int i = 0; i < n; i++) {
       sum += ir[i];
     }
-    final fingerNow = (sum / n) >= config.fingerThreshold;
+    // 〔0.0.0.12 舊寫法:一律比 fingerThreshold。AGC 鎖定後電流已拉高,沒手指的讀數
+    //   也跟著放大,改比鎖定後的門檻(fingerOffThresholdLocked,50000)。〕
+    // final fingerNow = (sum / n) >= config.fingerThreshold;
+    final threshold = (_agc.enabled && _agc.locked)
+        ? config.fingerOffThresholdLocked
+        : config.fingerThreshold;
+    final fingerNow = (sum / n) >= threshold;
     _noFingerBatches = fingerNow ? 0 : _noFingerBatches + 1;
 
     // 已出結果 / 中止中:只更新手指狀態,資料一筆都不進,等 reset()(= init)
@@ -275,8 +315,10 @@ class Max30102K2Fixed30 {
           _abortReason = K2AbortReason.fingerRemoved;
         }
       }
-      // 空轉 / 沉澱中離開:倒數還沒開始,不算中止,回到 waiting
+      // 空轉 / AGC / 沉澱中離開:倒數還沒開始,不算中止,回到 waiting
       _clearMeasurement();
+      // AGC:手指離開 = 這次量測結束 → 兩顆 LED 寫回基準 0x24(已經是基準就不寫)
+      final ledWrites = _agc.end();
       return K2FeedResult(
         firstAbs: 0,
         newIr: const [],
@@ -285,6 +327,7 @@ class Max30102K2Fixed30 {
         newRedTrim: const [],
         computed: early?.compute,
         didReset: true, // 時間軸歸零,呼叫端存的波形全部作廢(同即時版免洗模式)
+        ledWrites: ledWrites,
       );
     }
 
@@ -293,6 +336,36 @@ class Max30102K2Fixed30 {
     if (_sinceFingerOn <= config.fingerDeadSamples) {
       _totalSamples += n;
       return _emptyResult(firstAbs: _totalSamples - n);
+    }
+
+    // ── AGC(0.0.0.12):空轉之後、沉澱之前,把兩路 DC 調到目標帶並鎖定 ──
+    // AGC 期間電流一直在變,樣本一律不進緩衝;鎖定的那一批也不收,沉澱從下一批開始。
+    if (_agc.enabled) {
+      final wasLocked = _agc.locked;
+      if (_agc.state == K2AgcState.idle) _agc.start();
+      final ledWrites = _agc.feed(red, ir); // 鎖定後只更新讀數,不再調整
+      if (_agc.state == K2AgcState.failed) {
+        // 時限內沒鎖定 → 中止,鎖到 init(LED 已由 feed 寫回 0x24;原因看 agc.failReason)
+        _phase = K2Phase.aborted;
+        _abortReason = K2AbortReason.agcFailed;
+        _clearMeasurement();
+        return K2FeedResult(
+          firstAbs: 0,
+          newIr: const [],
+          newRed: const [],
+          newIrTrim: const [],
+          newRedTrim: const [],
+          computed: null,
+          didReset: true, // 時間軸歸零(同手指離開的中止)
+          ledWrites: ledWrites,
+        );
+      }
+      if (!wasLocked) {
+        _totalSamples += n;
+        _agcSamples += n;
+        return _emptyResult(
+            firstAbs: _totalSamples - n, ledWrites: ledWrites);
+      }
     }
 
     // ── 進緩衝 ──
@@ -370,6 +443,8 @@ class Max30102K2Fixed30 {
     _result = null;
     _abortReason = null;
     _phase = K2Phase.waiting;
+    // init 成功 → 韌體 MAX30102_Init() 已把兩顆 LED 寫回 0x24,AGC 只把紀錄歸位
+    _agc.onChipInit();
   }
 
   /// 只丟掉進行中的量測,**保留結果與中止狀態**(= server 收到 reset 關燈時呼叫)。
@@ -378,6 +453,9 @@ class Max30102K2Fixed30 {
     _clearMeasurement();
     _noFingerBatches = config.fingerOffBatches;
     if (_phase == K2Phase.measuring) _phase = K2Phase.waiting;
+    // reset 關燈(晶片回 POR,下次 init 回到 0x24)→ AGC 紀錄歸位。
+    // AGC 失敗原因屬於「中止狀態」,照樣保留到 init(失敗時 LED 紀錄早已寫回基準)。
+    if (_agc.failReason == null) _agc.onChipInit();
   }
 
   // ══════════════════════════════════════════════════════════════════
@@ -397,15 +475,21 @@ class Max30102K2Fixed30 {
     _winEnd = -1;
     _rawNextAbs = -1;
     _waveNextAbs = -1;
+    _agcSamples = 0;
   }
 
-  K2FeedResult _emptyResult({int? firstAbs}) => K2FeedResult(
+  K2FeedResult _emptyResult({
+    int? firstAbs,
+    List<K2LedWrite> ledWrites = const [],
+  }) =>
+      K2FeedResult(
         firstAbs: firstAbs ?? _totalSamples,
         newIr: const [],
         newRed: const [],
         newIrTrim: const [],
         newRedTrim: const [],
         computed: null,
+        ledWrites: ledWrites,
       );
 
   static ({List<double> trim, List<double> line}) _lineOf(List<int> buf) {

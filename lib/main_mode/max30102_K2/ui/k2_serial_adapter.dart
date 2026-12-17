@@ -21,6 +21,8 @@ import 'package:flutter/foundation.dart';
 import '../../../shared/services/localization_service.dart';
 import '../../../shared/services/serial_port_manager.dart';
 import '../fixed30/k2_core_fixed30.dart';
+import '../k2_agc.dart';
+import '../k2_cmd_queue.dart';
 import '../k2_config.dart';
 import '../realtime/k2_core.dart';
 import '../k2_hrv_calculator.dart';
@@ -42,7 +44,13 @@ class K2SerialAdapter extends ChangeNotifier {
       // 核心預設是 false(交接版的通用行為),這個開關只在這裡打開。
       : core = core ??
             Max30102K2(config: Max30102Config(resetOnFingerOff: true)),
-        coreFixed = coreFixed ?? Max30102K2Fixed30() {
+        // AGC(0.0.0.12):App 自己握著串口,LED 寫入送得出去 → 打開(核心預設關)。
+        // 測試注入的 coreFixed 照它自己的設定(預設關)。
+        coreFixed = coreFixed ??
+            Max30102K2Fixed30(config: Max30102Config(agcEnabled: true)) {
+    // 兩個核心吃同一份資料、控制同一顆晶片 → AGC 只能有一個在調。
+    // 固定核心主控(開始量測 → init → done 的流程本來就由它帶),即時核心跟隨它的狀態。
+    this.core.followAgc(this.coreFixed.agc);
     _parser.onPacket = _onPacket;
     _parser.onError = (reason, partial) {
       _log(trParams('k2_log_parse_error', {'reason': reason}));
@@ -219,6 +227,27 @@ class K2SerialAdapter extends ChangeNotifier {
   /// 固定 30 秒的結果(還沒出 / 已清除 = null)。
   K2Fixed30Result? get fixedResult => coreFixed.result;
 
+  // ── AGC(LED 電流自動調整,0.0.0.12)────────────────────────────────────
+
+  /// AGC 狀態(固定核心那一份,即時核心跟隨它)。畫面顯示用。
+  Max30102Agc get agc => coreFixed.agc;
+
+  // ── 命令佇列:一個一個送(0.0.0.12)────────────────────────────────────
+  //
+  // ⚠️ MCU 一次只能處理一個命令(見 k2_cmd_queue.dart):連著送兩個,第二個一定掉。
+  //    AGC 的寫入 / 讀回、「套用 LED 電流」都排進這裡,由 [_drainCmds] 一個一個送:
+  //    送出 → 等到**它的**回覆 → 才送下一個。量測中在輪次迴圈裡送(QUERY_FIFO
+  //    那一輪收尾之後、補節奏之前),所以也不會跟 QUERY_FIFO 疊在一起。
+
+  final K2CmdQueue _cmds = K2CmdQueue();
+
+  /// [_drainCmds] 正在等的那個回覆(由 [_onPacket] 完成)。
+  Completer<Uint8List?>? _cmdWait;
+
+  /// 正在送佇列的那一趟;null = 沒有在送。兩邊同時要送(手動按鈕 + 輪次迴圈)時
+  /// 共用同一趟,後到的等它送完,不會變成兩邊各送各的、疊在一起。
+  Future<void>? _draining;
+
   // ── 固定核心的原始資料副本(只為了快照)──────────────────────────────
   //
   // 固定核心算完就清掉自己的緩衝,結果裡只有數值。提早結束(≥ 28 秒手指離開)時,
@@ -321,6 +350,9 @@ class K2SerialAdapter extends ChangeNotifier {
     // 正在等的那一輪不去 complete 它 —— 讓它自己逾時,迴圈下一圈就會退出。
     // 這裡強行完成會讓那一輪被算成「有回應」或「延遲」,兩個都不是事實。
     _awaiting = null;
+    // 還沒送的命令丟掉:結束(done)時會送 RESET 關燈、中止時等下一次開始量測的 init,
+    // 兩者都由韌體把 LED 重設,排著的寫入已經沒有意義
+    _cmds.clear();
     if (manager.onRawBytes == _parser.feed) manager.onRawBytes = null;
     _log(tr('k2_log_stop'));
     notifyListeners();
@@ -389,6 +421,11 @@ class K2SerialAdapter extends ChangeNotifier {
         notifyListeners();
       }
 
+      // 排著的命令(AGC 寫入 / 讀回)在這裡一個一個送:QUERY_FIFO 這一輪已經收尾,
+      // 不會跟它疊在一起;每個都等到回覆才送下一個(MCU 一次只收得下一個命令)。
+      // 手動按鈕那一趟還在送的話也等它送完,才送下一個 QUERY_FIFO。
+      if (!_cmds.idle || _draining != null) await _drainCmds();
+
       await pace; // 補足節奏(逾時的那輪已經超過,會立刻過)
     }
   }
@@ -398,7 +435,8 @@ class K2SerialAdapter extends ChangeNotifier {
   /// 免洗版沒有長期池,這一支就是「全部歸零」的唯一入口。
   void reset() {
     core.reset();
-    coreFixed.reset();
+    coreFixed.reset(); // 含 AGC 紀錄歸位(呼叫時機 = init 成功,韌體已把 LED 寫回 0x24)
+    _cmds.clear(); // init 之後排著的 AGC 寫入都已過時
     _fxIr.clear();
     _fxRed.clear();
     fixedBuf = null;
@@ -525,10 +563,23 @@ class K2SerialAdapter extends ChangeNotifier {
         'WRITE_REG 0x${reg.toRadixString(16)}=0x${value.toRadixString(16)}',
       );
 
-  /// 套用目前 config 的 LED 電流到晶片(兩顆 reg)。
+  /// 套用目前 config 的 LED 電流到晶片(兩顆 reg),一個一個送。
   void applyLedCurrent() {
-    sendWriteReg(Max30102Protocol.kRegLedRed, core.config.ledCurrentRed);
-    sendWriteReg(Max30102Protocol.kRegLedIr, core.config.ledCurrentIr);
+    // 〔0.0.0.12 舊寫法:兩個 WRITE_REG 連著送。MCU 一次只收得下一個命令,第二個會掉
+    //   (見 k2_cmd_queue.dart);改走命令佇列,第一個回覆了才送第二個。〕
+    // sendWriteReg(Max30102Protocol.kRegLedRed, core.config.ledCurrentRed);
+    // sendWriteReg(Max30102Protocol.kRegLedIr, core.config.ledCurrentIr);
+    for (final w in [
+      K2LedWrite(Max30102Protocol.kRegLedRed, core.config.ledCurrentRed),
+      K2LedWrite(Max30102Protocol.kRegLedIr, core.config.ledCurrentIr),
+    ]) {
+      _cmds.add(K2Cmd.write(w));
+    }
+    // 量測中由輪次迴圈送;沒在量測就現在送(要收得到回覆才能確認,先掛上接收)
+    if (!_roundRunning) {
+      manager.onRawBytes ??= _parser.feed;
+      unawaited(_drainCmds());
+    }
   }
 
   void _sendQuery() {
@@ -558,6 +609,100 @@ class K2SerialAdapter extends ChangeNotifier {
     if (label != null) _log(trParams('k2_log_tx', {'label': label}));
   }
 
+  /// 把佇列裡的命令一個一個送:送出 → 等**它的**回覆(最多 [roundTimeoutMs])→ 才送下一個。
+  ///
+  /// 量測中由輪次迴圈呼叫(QUERY_FIFO 那一輪收尾之後、補節奏之前),兩個寫入也都在
+  /// 下一次 QUERY_FIFO 之前送達 —— 核心「寫入後丟 2 批」的前提不變。
+  /// 沒在量測時(「套用 LED 電流」)直接呼叫。
+  Future<void> _drainCmds() =>
+      _draining ??= _drainLoop().whenComplete(() => _draining = null);
+
+  Future<void> _drainLoop() async {
+    while (true) {
+      final c = _cmds.takeNext();
+      if (c == null) break;
+      final w = _cmdWait = Completer<Uint8List?>();
+      _send(c.packet(activeBoard ?? Max30102Protocol.kDefaultBoard), c.label);
+      final reply = await w.future.timeout(
+        const Duration(milliseconds: roundTimeoutMs),
+        onTimeout: () => null,
+      );
+      _cmdWait = null;
+      if (reply == null) {
+        _cmds.abandon();
+        _log(trParams('k2_log_cmd_no_reply', {
+          'label': c.label ?? 'READ_REG 0x${c.reg.toRadixString(16)}',
+          'ms': '$roundTimeoutMs',
+        }));
+        continue; // 放棄這一個,換下一個
+      }
+      if (c.isRead) _onAgcReadback(reply);
+    }
+  }
+
+  /// AGC 讀回的回覆:與鎖定值不符(韌體自救把 LED 打回 0x24)→ 補寫排進佇列。
+  void _onAgcReadback(Uint8List reply) {
+    final w = coreFixed.agcOnReadback(reply[5], reply[6]);
+    if (w.isEmpty) return;
+    for (final x in w) {
+      _cmds.add(K2Cmd.write(x, label: 'AGC WRITE_REG $x'));
+    }
+    _log(trParams('k2_log_agc_fw_recover', {'w': w.join(' ')}));
+    notifyListeners();
+  }
+
+  /// AGC(0.0.0.12):固定核心(主控)這一批交出的 LED 寫入排進佇列、狀態變化寫進日誌、
+  /// 鎖定後定期排一個讀回(韌體自救偵測)。只在收到 FIFO 回應時呼叫。
+  /// 真正送出由輪次迴圈的 [_drainCmds] 負責(一個一個來)。
+  void _agcAfterFeed(K2AgcState before, List<K2LedWrite> writes) {
+    for (final w in writes) {
+      _cmds.add(K2Cmd.write(w, label: 'AGC WRITE_REG $w'));
+    }
+
+    final a = coreFixed.agc;
+    if (a.state != before) {
+      String led(int v) =>
+          '0x${v.toRadixString(16).padLeft(2, '0')}(${(v * 0.2).toStringAsFixed(1)}mA)';
+      String pct(double? p) => p == null ? '—' : p.toStringAsFixed(1);
+      switch (a.state) {
+        case K2AgcState.adjusting:
+          _log(tr('k2_log_agc_start'));
+        case K2AgcState.locked:
+          _log(trParams('k2_log_agc_locked', {
+            'ir': led(a.ledIr),
+            'irPct': pct(a.dcIrPct),
+            'red': led(a.ledRed),
+            'redPct': pct(a.dcRedPct),
+            'sec': ((a.lockMs ?? 0) / 1000).toStringAsFixed(1),
+          }));
+        case K2AgcState.failed:
+          _log(trParams('k2_log_agc_failed', {'reason': a.failReason?.name ?? ''}));
+          // 一路:`0x24 30.1% → 0x42`(丟掉的批讀數印 —;沒寫入就沒有箭頭)
+          String step(int l, double? p, int? s) =>
+              '0x${l.toRadixString(16).padLeft(2, '0')} '
+              '${p == null ? '—' : '${p.toStringAsFixed(1)}%'}'
+              '${s == null ? '' : ' → 0x${s.toRadixString(16).padLeft(2, '0')}'}';
+          for (final t in a.trace) {
+            _log(trParams('k2_log_agc_step', {
+              't': (t.ms / 1000).toStringAsFixed(1),
+              'ir': step(t.irLed, t.irPct, t.irSet),
+              'red': step(t.redLed, t.redPct, t.redSet),
+            }));
+          }
+        case K2AgcState.idle:
+          break; // 手指離開 / init:每次量測都會發生,不寫
+      }
+      notifyListeners();
+    }
+
+    // 讀回(韌體自救偵測):只在沒有其他命令時排;時機由核心決定(每秒一顆)。
+    // label 留空 = 不寫日誌(每秒一次會洗版),回覆在 [_drainCmds] 交給 [_onAgcReadback]。
+    if (_cmds.idle) {
+      final reg = coreFixed.agcReadbackDue();
+      if (reg != null) _cmds.add(K2Cmd.read(reg));
+    }
+  }
+
   // ══════════════════════════════════════════════════════════════
   // 收到封包 → 餵核心
   // ══════════════════════════════════════════════════════════════
@@ -580,6 +725,12 @@ class K2SerialAdapter extends ChangeNotifier {
         packet.length > 5 &&
         packet[4] == Max30102Protocol.kSubReInit) {
       initWait.complete(packet[5] == 1);
+    }
+
+    // 佇列裡那個命令的回覆(WRITE 回聲 / READ 讀回值)→ 交給等在那裡的 [_drainCmds]
+    if (_cmds.complete(packet) != null) {
+      final w = _cmdWait;
+      if (w != null && !w.isCompleted) w.complete(packet);
     }
 
     // ── 板子偵測:packet[2] 是來源板子身分 ──────────────────────────
@@ -624,6 +775,7 @@ class K2SerialAdapter extends ChangeNotifier {
       didReset: r.didReset,
       cap: _waveCap,
       deadSamples: core.config.fingerDeadSamples,
+      agcSamples: core.agcSamples,
       settleSamples: core.config.settleSamples,
       // 畫圖用 IR(= server 送出的 wave),定長模式的波形圖直接畫這個
       waveFirstAbs: r.waveFirstAbs,
@@ -632,7 +784,12 @@ class K2SerialAdapter extends ChangeNotifier {
     // 固定 30 秒對照:同一包原封丟進去
     final phaseBefore = coreFixed.phase;
     final fxBefore = coreFixed.totalSamples;
-    coreFixed.feedData(packet);
+    final agcBefore = coreFixed.agc.state;
+    final fr = coreFixed.feedData(packet);
+    // AGC 的寫入 / 讀回排進佇列,這一輪收尾之後由輪次迴圈一個一個送
+    if (packet.length > 4 && packet[4] == Max30102Protocol.kSubQueryFifo) {
+      _agcAfterFeed(agcBefore, fr.ledWrites);
+    }
     final phaseNow = coreFixed.phase;
     _trackFixedRaw(packet, fxBefore, phaseBefore);
     if (phaseNow != phaseBefore) {
@@ -642,7 +799,9 @@ class K2SerialAdapter extends ChangeNotifier {
         sendReset();
         stop();
       } else if (phaseNow == K2Phase.aborted) {
-        _log(tr('k2_log_fx_aborted'));
+        _log(tr(coreFixed.abortReason == K2AbortReason.agcFailed
+            ? 'k2_log_fx_agc_failed'
+            : 'k2_log_fx_aborted'));
         stop(); // 等使用者重按「開始量測」(→ init)
       }
       notifyListeners();
@@ -882,6 +1041,7 @@ class K2SerialAdapter extends ChangeNotifier {
                   0, fixed.chartRed.length - fixed.red.length - fixed.tailLen)
               : List<int>.of(fixedWindow.preRed),
           'preDeadSamples': fixedWindow.deadSamples,
+          'preAgcSamples': fixedWindow.agcSamples, // 0.0.0.12:空轉與沉澱之間的 AGC 段
           'preSettleSamples': fixedWindow.settleSamples,
           // 開頭段的最後一筆 + 1 = 這個值 = ir[0] 的絕對位置
           'preBaseAbs': fixed != null ? fixed.base : fixedWindow.base,

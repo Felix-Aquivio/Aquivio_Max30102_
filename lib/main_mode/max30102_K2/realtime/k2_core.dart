@@ -29,6 +29,7 @@
 
 import 'dart:typed_data';
 
+import '../k2_agc.dart';
 import '../k2_algorithm.dart';
 import '../k2_beatseries.dart';
 import '../k2_config.dart';
@@ -159,6 +160,21 @@ class K2Compute {
         rrPoints = const [],
         spikeMax = 0,
         troughAbs = const [];
+
+  /// 手指在,但 AGC 時限內沒把 DC 調到目標帶(0.0.0.12)。所有數值 null,直到手指離開。
+  /// 原因看 `Max30102Agc.failReason`。
+  const K2Compute.agcFailed()
+      : fingerPresent = true,
+        sqiOk = false,
+        settling = false,
+        orient = K2ChannelOrient.unknown,
+        bpm = null,
+        spo2 = null,
+        hrv = null,
+        rr = const [],
+        rrPoints = const [],
+        spikeMax = 0,
+        troughAbs = const [];
 }
 
 /// feedData() 的回傳。
@@ -212,6 +228,13 @@ class K2FeedResult {
   /// 100Hz 下約 497 天才會發生,實務上不會遇到;擺著是為了不留下無聲的錯。
   final bool didReset;
 
+  /// **AGC 要寫的 LED 電流**(0.0.0.12)。空 = 這批不用寫。
+  ///
+  /// 核心不碰串口,由呼叫端送出(`K2LedWrite.packet()`,值已夾在 0~255)。
+  /// ⚠️ 必須在**下一次 QUERY_FIFO 之前**送出 —— AGC 寫入後丟掉 2 批,前提是寫入
+  ///    緊接在這一批之後(見 k2_agc.dart)。只有 config.agcEnabled 開著才會有東西。
+  final List<K2LedWrite> ledWrites;
+
   const K2FeedResult({
     required this.firstAbs,
     required this.newIr,
@@ -223,6 +246,7 @@ class K2FeedResult {
     this.waveFirstAbs = 0,
     this.newIrWave = const [],
     this.newIrWaveTrim = const [],
+    this.ledWrites = const [],
   });
 
   /// 這次有沒有算出新結果(等同 computed != null)。
@@ -249,7 +273,8 @@ class Max30102K2 {
   /// 可調參數(見 k2_config.dart)。運行中可改、即時生效。
   final Max30102Config config;
 
-  Max30102K2({Max30102Config? config})
+  /// [clockMs]:AGC 時限 / 達標窗用的時鐘,只給測試注入假時鐘;正式執行不帶 = Stopwatch。
+  Max30102K2({Max30102Config? config, int Function()? clockMs})
       : config = config ?? Max30102Config() {
     // 軟體給的設定先過一次監督(見 k2_setting_limits):超出範圍的直接夾回合法區間。
     // 不夾的話有些值會讓核心安靜地完全沒有輸出,甚至除以零丟例外。
@@ -259,9 +284,44 @@ class Max30102K2 {
       irAt: _irAt,
       maxBeats: Max30102Config.maxBeats,
     );
+    _agc = Max30102Agc(config: this.config, clockMs: clockMs);
     _clearOrient(); // 強制模式(指標 1 / 2)一開機就是「已鎖定」,不必等第一次手指離開
     _noFingerBatches = this.config.fingerOffBatches; // 開機 = 沒手指,見 [_noFingerBatches]
   }
+
+  // ── AGC(LED 電流自動調整,0.0.0.12)──────────────────────────────────
+
+  /// AGC 狀態機。預設自己一份、自己主控(判斷 + 吐 [K2FeedResult.ledWrites])。
+  Max30102Agc get agc => _agc;
+  late Max30102Agc _agc;
+
+  /// false = 跟隨別的核心的 AGC(見 [followAgc]):只看它的狀態,不判斷、不吐寫入。
+  bool _agcDriver = true;
+
+  /// 這次量測在 AGC 階段丟掉的筆數(App 畫開頭區塊用)。手指離開 / reset 歸零。
+  int get agcSamples => _agcSamples;
+  int _agcSamples = 0;
+
+  /// **跟隨模式**:改看 [shared] 的 AGC(App 同時跑即時 / 固定兩個核心、控制同一顆晶片)。
+  ///
+  /// 同一顆晶片只能有一個 AGC 在調電流,兩個各調各的會互相打架。跟隨的這一個:
+  ///   · 不呼叫 start / feed / end / onChipInit,[K2FeedResult.ledWrites] 永遠是空的;
+  ///   · 照 [shared] 的狀態走流程 —— 還沒鎖定就繼續丟資料(同空轉),鎖定後才進沉澱;
+  ///   · 開關看 [shared] 那一份的 config.agcEnabled,不看自己的。
+  /// 主控的核心要先吃同一批資料還是後吃都可以:兩邊都是在「鎖定之後的下一批」才進沉澱。
+  void followAgc(Max30102Agc shared) {
+    _agc = shared;
+    _agcDriver = false;
+  }
+
+  /// 鎖定後該不該讀回 LED 暫存器(韌體自救偵測)。回傳要讀的暫存器;null = 還不用。
+  /// 呼叫端送 READ_REG,收到回覆交給 [agcOnReadback]。跟隨模式一律 null。
+  int? agcReadbackDue() =>
+      (_agcDriver && _agc.enabled) ? _agc.readbackDue() : null;
+
+  /// READ_REG 的回覆。與鎖定值不符 → 回傳要補寫的(呼叫端照樣送出)。
+  List<K2LedWrite> agcOnReadback(int reg, int value) =>
+      _agcDriver ? _agc.onReadback(reg, value) : const [];
 
   /// 指標 1 / 2:方向寫死,不走判定(見 [Max30102Config.channelModeDefault])。
   bool get _orientForced => config.channelMode != Max30102Config.channelModeAuto;
@@ -429,7 +489,14 @@ class Max30102K2 {
     for (int i = 0; i < n; i++) {
       sum += ir[i];
     }
-    final fingerNow = (sum / n) >= config.fingerThreshold;
+    // 〔0.0.0.12 舊寫法:一律比 fingerThreshold。AGC 鎖定後電流已拉高,沒手指的讀數
+    //   也跟著放大,改比鎖定後的門檻(fingerOffThresholdLocked,50000)。〕
+    // final fingerNow = (sum / n) >= config.fingerThreshold;
+    final threshold = (_agc.enabled && _agc.locked)
+        ? config.fingerOffThresholdLocked
+        : config.fingerThreshold;
+    final fingerNow = (sum / n) >= threshold;
+    var ledWrites = const <K2LedWrite>[];
 
     // 去彈跳:單批掉到門檻以下不算離開(接觸微抖就重來的話,10 秒量測做不完)。
     // 觀察期間樣本**照收**,不然 _ir 中間會出現時間斷層;確認離開時反正全清。
@@ -474,6 +541,9 @@ class Max30102K2 {
         // 序列鎖死在半速。樣本緩衝都清了,從它算出來的拍沒有理由留著。
         _beats.reset();
         _lastFedAbs = -1;
+        // AGC:手指離開 = 這次量測結束 → 兩顆 LED 寫回基準 0x24,下一位從同一個起點開始
+        if (_agcDriver) ledWrites = _agc.end();
+        _agcSamples = 0;
 
         // ── 免洗模式:連絕對索引一起歸零,下一次量測完全從零開始 ──────────
         //
@@ -502,6 +572,7 @@ class Max30102K2 {
         newRedTrim: const [],
         computed: _last,
         didReset: didReset,
+        ledWrites: ledWrites,
       );
     }
 
@@ -523,6 +594,36 @@ class Max30102K2 {
         computed: _last,
         didReset: didReset,
       );
+    }
+
+    // ── AGC(0.0.0.12):空轉之後、沉澱之前,把兩路 DC 調到目標帶並鎖定 ──────────
+    // AGC 期間電流一直在變,樣本一律不進緩衝(進了就是階躍,帶通會振鈴出假谷);
+    // 鎖定的那一批也不收,沉澱從下一批開始。時間軸照走(同空轉期)。
+    // 跟隨模式(App)只看主控那一份的狀態,不判斷、不吐寫入。
+    if (_agc.enabled) {
+      final wasLocked = _agc.locked;
+      if (_agcDriver) {
+        if (_agc.state == K2AgcState.idle) _agc.start();
+        ledWrites = _agc.feed(red, ir); // 鎖定後只更新讀數,不再調整
+      }
+      if (!wasLocked) {
+        _totalSamples += n;
+        _agcSamples += n;
+        // 失敗:停在這裡、數值全 null,直到手指離開(LED 已由 feed 寫回 0x24)
+        _last = _agc.state == K2AgcState.failed
+            ? const K2Compute.agcFailed()
+            : const K2Compute.settling();
+        return K2FeedResult(
+          firstAbs: _totalSamples - n,
+          newIr: const [],
+          newRed: const [],
+          newIrTrim: const [],
+          newRedTrim: const [],
+          computed: _last,
+          didReset: didReset,
+          ledWrites: ledWrites,
+        );
+      }
     }
 
     // ── 有手指且空轉期已過 → 進緩衝 ──────────────────────────────────
@@ -739,6 +840,10 @@ class Max30102K2 {
     _last = null;
     _clearOrient();
     _beats.reset();
+    // reset 的時機 = 晶片剛 init / reset(server 的晶片指令、切換進料模式、App 開始量測)
+    // → 韌體已把 LED 寫回 0x24(reset 則關燈,下次 init 回 0x24),AGC 只把紀錄歸位。
+    if (_agcDriver) _agc.onChipInit();
+    _agcSamples = 0;
   }
 
   /// 把通道方向的判定狀態全部歸零 —— 下一次量測從頭判。

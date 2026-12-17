@@ -35,6 +35,27 @@
 /// | `0.0.0.8` | 找谷 / 畫圖的線改成 0.7~3.5 Hz 零相位帶通(兩者仍是同一條);只收離最新資料 1.5 秒以前的谷;RR 逐筆分類(乾淨 / 漏拍 / 偽拍),只有乾淨的進 HRV;`confidence` 改看乾淨比例,恢復 `rough`(**數值變動**);`wave` 落後約 1.5 秒;通道方向改為**固定對調**、不再自動判定(**行為變更**) |
 /// | `0.0.0.9` | `POST /chip/reset` 之後到下一次 init 成功前,丟棄所有 FIFO 資料 → `fingerPresent` 固定 false;`/chip/*` 完成後立刻推一筆 `/stream`;核心 reset / 啟動後第一批沒手指的資料就回報 false(原本前 2 批誤報 true)(**行為變更**) |
 /// | `0.0.1-fixed30s` | **固定 30 秒模式(預設)**:倒數 30 秒只送波形,到點一次算出結果;新增 `calcMode` / `phase` / `remainingSec` / `abortReason`;結果保留到 init;`bpm` = HRV 平均心率;`--calc realtime` 可切回即時模式(**行為變更**) |
+/// | `0.0.0.12-fixed30s` | **LED 電流自動調整(AGC)**:serial 模式下,空轉後把兩路 DC 調到 50~60% 滿刻度再開始沉澱,鎖定後整段不變;新增 `agc` 區塊、`abortReason = agcFailed`;手指門檻 50000 → 30000(鎖定後 50000)(**行為變更**)。包名接 V11 之後的 12;`0.0.1-fixed30s` 是程式裡的舊字串,交付包當時叫 V11_1 / V11_2 |
+///
+/// ## ⚠️ `0.0.0.12-fixed30s`:LED 電流自動調整(AGC)
+///
+/// 起因:展場(冬天的日本)常有人量不到 —— LED 固定 `0x24`(7.2 mA),手指透光差異大,
+/// DC 低的人連手指門檻 50000 都過不了。計畫與討論結論:`aidocs/plan/agc計畫.md`。
+///
+/// | 改了什麼 | 在哪 |
+/// |---|---|
+/// | 空轉 1.5 秒後、沉澱前插入 AGC:每批看兩路 DC,出 50~60% 就按比例改電流(寫入後丟 2 批),兩路各自連續 3 個 0.4 秒窗都在範圍內才鎖定;最多 3 + 2 = 5 秒,做不到判失敗、LED 寫回 0x24。AGC 期間的樣本不進緩衝 | `Max30102Agc`、兩個核心的 `feedSamples` |
+/// | 手指門檻:等手指 / AGC 期間 30000,鎖定後判斷離開用 50000 | `Max30102Config.fingerThreshold` / `fingerOffThresholdLocked` |
+/// | 新增 `agc` 區塊:`state` / `ledIr` / `ledRed` / `dcIrPct` / `dcRedPct` / `failReason` / `fwRecoverCount`。兩種計算模式、`/vitals` 與 `/stream` 都有 | `VitalsEngine.agcJson` |
+/// | fixed30:AGC 失敗 → `phase = aborted`、`abortReason = agcFailed`(哪一路看 `agc.failReason`),鎖到 init。realtime:只看 `agc.state = failed`,數值全 null 直到手指離開 | `K2AbortReason.agcFailed`、`K2Compute.agcFailed` |
+/// | 手指離開 → server 主動把兩顆寫回 0x24;init 由韌體寫回 | `Max30102Agc.end` / `onChipInit` |
+/// | 鎖定後每秒讀回一次 `0x0C` / `0x0D`(輪流),不符(韌體自救把 LED 打回 0x24)就寫回、`fwRecoverCount` +1 | `Max30102Agc.readbackDue` / `onReadback`、`SerialSource._pollReadback` |
+/// | `GET /chip` 的 `expected` / `inSync`:AGC 開著時比 AGC 目前的紀錄,不比設定檔 | `_handleChipStatus` |
+///
+/// 沒變的:feed 模式**不做 AGC**(server 沒有串口,寫不了 LED),`agc.state` 固定 idle,
+/// 其餘行為與上一版相同。API 路徑、啟動參數、串口協定不變。
+/// **下游要注意:** 從放手指到開始倒數,由約 3.5 秒變成約 5 秒(AGC 最多再多 5 秒,
+/// 最長 8.5 秒);期間 `settling` = true。
 ///
 /// ## ⚠️ `0.0.1-fixed30s`:預設改成固定 30 秒、最後一次算
 ///
@@ -184,4 +205,4 @@
 ///
 /// 手上若有自稱 `0.0.0.3` 的執行檔,**一律當成 `8ec45ce` 那版**(偏嚴),
 /// 並建議升到 `0.0.0.4`。
-const String kServerVersion = '0.0.1-fixed30s';
+const String kServerVersion = '0.0.0.12-fixed30s';

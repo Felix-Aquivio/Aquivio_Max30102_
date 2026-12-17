@@ -27,6 +27,8 @@ import 'dart:typed_data';
 import 'package:libserialport/libserialport.dart';
 
 import 'package:flutter_firmware_tester_unified/main_mode/max30102_K2/fixed30/k2_core_fixed30.dart';
+import 'package:flutter_firmware_tester_unified/main_mode/max30102_K2/k2_agc.dart';
+import 'package:flutter_firmware_tester_unified/main_mode/max30102_K2/k2_cmd_queue.dart';
 import 'package:flutter_firmware_tester_unified/main_mode/max30102_K2/k2_config.dart';
 import 'package:flutter_firmware_tester_unified/main_mode/max30102_K2/k2_hrv_calculator.dart';
 import 'package:flutter_firmware_tester_unified/main_mode/max30102_K2/realtime/k2_core.dart';
@@ -175,6 +177,25 @@ class SerialSource extends FeedSource {
   /// 指令逾時。MCU 正常時 100ms 內就會回,1 秒已經很寬鬆。
   static const Duration _cmdTimeout = Duration(seconds: 1);
 
+  // ── AGC 的寫入 / 讀回(0.0.0.12)──────────────────────────────────────
+  //
+  // ⚠️ MCU 一次只能處理一個命令(見 k2_cmd_queue.dart),所以一律排隊、一個一個送:
+  //   · 收到 FIFO 回應、核心算完之後才送第一個(MCU 剛回完,手上沒事)
+  //   · 收到**它的**回覆(WRITE 的回聲 / READ 的讀回值)才送下一個
+  //   · 還在等回覆時,輪詢這一拍不送 QUERY_FIFO(MCU 緩衝 24 筆,晚 100ms 不掉資料)
+  //   · 人為指令([request])等 AGC 命令回完才送;它在等回覆時 AGC 也不插隊
+  // 不佔 [_pending] 那個位子(那是給人為指令用的)。
+
+  /// AGC 命令佇列。
+  final K2CmdQueue _agcCmds = K2CmdQueue();
+
+  /// 等待中的 AGC 命令送出後經過了幾次輪詢。到 [_agcMaxAge] 還沒回覆 → 放棄、換下一個。
+  int _agcAge = 0;
+
+  /// 正常 10~40ms 就回;兩拍(100~200ms)還沒回就當作掉了。
+  /// 不能等更久:等待期間不送 QUERY,MCU 緩衝只有 24 筆(240ms)。
+  static const int _agcMaxAge = 2;
+
   @override
   String get name => 'serial';
 
@@ -190,13 +211,18 @@ class SerialSource extends FeedSource {
     }
 
     final completer = Completer<Uint8List>();
-    _pending = completer;
+    _pending = completer; // 先佔位子:從這裡開始 AGC 不會再送新的命令
     _pendingSub = expectSub;
+    // AGC 命令還在等回覆 → 等它回完再送(MCU 一次只收得下一個命令),最多約 300ms
+    for (var i = 0; i < 30 && _agcCmds.inflight != null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
     try {
       port.write(packet);
     } catch (e) {
       _pending = null;
       _pendingSub = -1;
+      _pumpAgc();
       rethrow;
     }
 
@@ -210,6 +236,7 @@ class SerialSource extends FeedSource {
       // 不論成功、逾時或例外,都要把位子讓出來,否則之後的指令全被擋住。
       _pending = null;
       _pendingSub = -1;
+      _pumpAgc(); // 排著的 AGC 命令接著送
     }
   }
 
@@ -231,6 +258,18 @@ class SerialSource extends FeedSource {
       // ── 分流:資料歸資料,指令回覆歸指令 ──
       final sub = pkt.length > 4 ? pkt[4] : -1;
       if (sub != Max30102Protocol.kSubQueryFifo) {
+        // 等待中那個 AGC 命令的回覆 → 結案,送下一個
+        final done = _agcCmds.complete(pkt);
+        if (done != null) {
+          if (done.isRead) {
+            engine.agcOnReadback(pkt[5], pkt[6]); // 讀回值不符 → 引擎排出補寫
+            _queueLedWrites();
+          } else {
+            _log('🔆 ${done.label}(MCU 已回覆)', '${done.label} (acknowledged by MCU)');
+          }
+          _pumpAgc();
+          return;
+        }
         // 這是某個指令的回覆。有人在等就交給他;沒人等就是遲到的回覆,丟掉。
         final waiting = _pending;
         if (waiting != null && !waiting.isCompleted && sub == _pendingSub) {
@@ -246,6 +285,15 @@ class SerialSource extends FeedSource {
         final (zh, en) = _biError('⚠ feedPacket 失敗', 'feedPacket failed', e);
         _log(zh, en);
       }
+      // AGC 的寫入排進佇列;鎖定後定期讀回(只在沒有其他 AGC 命令時排)。
+      // 現在就開始送:MCU 剛回完這一包,一個一個送完都還趕得上下一次 QUERY_FIFO
+      // (核心「寫入後丟 2 批」的前提)。
+      _queueLedWrites();
+      if (_agcCmds.idle) {
+        final reg = engine.agcReadbackDue();
+        if (reg != null) _agcCmds.add(K2Cmd.read(reg));
+      }
+      _pumpAgc();
     };
 
     final port = SerialPort(portName);
@@ -321,6 +369,8 @@ class SerialSource extends FeedSource {
   /// RE-INIT:把晶片重新初始化成可用狀態。
   /// 回覆的 byte[5]:1 = 成功、0 = 失敗。
   Future<void> initChip() async {
+    // 排著的 AGC 寫入作廢:init 之後送出去會蓋掉韌體剛寫回的 0x24(已送出的那個 request 會等它回完)
+    _agcCmds.clearWaiting();
     final res = await request(
       Max30102Protocol.buildReInit(board: board),
       Max30102Protocol.kSubReInit,
@@ -339,6 +389,7 @@ class SerialSource extends FeedSource {
   /// 資料正是要擋的東西,等 MCU 確認才設就漏掉了。送失敗(MCU 沒回)就還原,
   /// 晶片多半還醒著,不該把資料擋掉。
   Future<void> resetChip() async {
+    _agcCmds.clearWaiting(); // 關燈之後排著的 AGC 寫入已經沒有意義
     final wasAsleep = engine.chipAsleep;
     engine.chipAsleep = true;
     try {
@@ -369,6 +420,16 @@ class SerialSource extends FeedSource {
     if (_stopped) return;
     final port = _port;
     if (port == null) return;
+    // AGC 命令還在等回覆 → 這一拍不送 QUERY,免得兩個命令疊在一起(MCU 一次只收得下一個)
+    final waiting = _agcCmds.inflight;
+    if (waiting != null) {
+      if (++_agcAge < _agcMaxAge) return;
+      _agcCmds.abandon();
+      final what = waiting.label ?? 'AGC READ_REG 0x${waiting.reg.toRadixString(16)}';
+      _log('⚠ $what:MCU 沒有回覆,放棄、改送下一個',
+          '$what: no reply from MCU; dropped, moving on');
+      // 這一拍照常送 QUERY;佇列裡剩下的等這次 FIFO 回應之後再送
+    }
     try {
       port.write(Max30102Protocol.buildQueryFifo(board: board));
     } catch (e) {
@@ -385,6 +446,45 @@ class SerialSource extends FeedSource {
     }
   }
 
+  /// 引擎交出的 LED 寫入排進 AGC 佇列(值已由 K2LedWrite 夾在 0~255)。
+  void _queueLedWrites() {
+    for (final w in engine.takeLedWrites()) {
+      _agcCmds.add(K2Cmd.write(w, label: 'AGC WRITE_REG $w'));
+    }
+  }
+
+  /// 沒有命令在等回覆時,送出佇列裡的下一個 AGC 命令。
+  void _pumpAgc() {
+    final port = _port;
+    if (port == null) return;
+    if (_pending != null) return; // 人為指令在等回覆 → 它回完會再叫這裡
+    while (true) {
+      final c = _agcCmds.takeNext();
+      if (c == null) return;
+      final what = c.label ?? 'AGC READ_REG 0x${c.reg.toRadixString(16)}';
+      if (_writeAgc(port, c.packet(board), what)) {
+        _agcAge = 0;
+        return; // 等它的回覆
+      }
+      _agcCmds.abandon(); // 寫出失敗(已記錄)→ 換下一個
+    }
+  }
+
+  /// AGC 的寫入 / 讀回一律檢查 write() 的回傳值:沒寫完 = 送出半截封包 →
+  /// MCU checksum 不過、不會照做(同 App 的 `SerialPortManager._writeBytes`)。
+  bool _writeAgc(SerialPort port, Uint8List bytes, String what) {
+    try {
+      final n = port.write(bytes);
+      if (n == bytes.length) return true;
+      _log('⚠ $what 只寫出 $n / ${bytes.length} bytes',
+          '$what: only $n of ${bytes.length} bytes written');
+    } catch (e) {
+      final (zh, en) = _biError('⚠ $what 送出失敗', '$what failed', e);
+      _log(zh, en);
+    }
+    return false;
+  }
+
   @override
   Future<void> stop() async {
     _stopped = true;
@@ -398,6 +498,7 @@ class SerialSource extends FeedSource {
     }
     _pending = null;
     _pendingSub = -1;
+    _agcCmds.clear();
     // 每一段都各自 try,任何一步失敗都不能擋住後面的釋放。
     try {
       await _sub?.cancel();
@@ -472,6 +573,8 @@ class ApiServer {
   String get mode => _source.name;
 
   Future<void> start() async {
+    // AGC 只在 serial 模式開:server 自己握著串口,LED 寫入才送得出去(0.0.0.12)
+    engine.agcEnabled = _source is SerialSource;
     await _source.start();
     final server = await HttpServer.bind(
         InternetAddress.anyIPv4, opts.port, shared: false);
@@ -737,8 +840,17 @@ class ApiServer {
       final chipOk = partId == Max30102Protocol.kPartIdValue;
       // 晶片實際的 LED 電流與本程式設定的是否一致。不一致代表晶片被別的東西
       // 改過(或復位回 baseline 0x24) → 演算法用的參數與硬體實況對不上。
-      final inSync =
-          chipOk && ledRed == cfg.ledCurrentRed && ledIr == cfg.ledCurrentIr;
+      // 〔0.0.0.12 舊寫法:一律比設定檔。AGC 開著時電流由 AGC 每次量測自己調,
+      //   改比 AGC 目前的紀錄(沒在量測時就是 0x24)。〕
+      // final inSync =
+      //     chipOk && ledRed == cfg.ledCurrentRed && ledIr == cfg.ledCurrentIr;
+      final expRed = cfg.agcEnabled
+          ? engine.agc.ledOfReg(Max30102Protocol.kRegLedRed)
+          : cfg.ledCurrentRed;
+      final expIr = cfg.agcEnabled
+          ? engine.agc.ledOfReg(Max30102Protocol.kRegLedIr)
+          : cfg.ledCurrentIr;
+      final inSync = chipOk && ledRed == expRed && ledIr == expIr;
 
       await _json(req, {
         'mcu': {'online': true},
@@ -750,8 +862,8 @@ class ApiServer {
         },
         'expected': {
           'partId': '0x${Max30102Protocol.kPartIdValue.toRadixString(16)}',
-          'ledRed': cfg.ledCurrentRed,
-          'ledIr': cfg.ledCurrentIr,
+          'ledRed': expRed,
+          'ledIr': expIr,
         },
         'inSync': inSync,
         if (!chipOk) ...{
@@ -833,6 +945,8 @@ class ApiServer {
       // 休眠旗標也清掉:切到 feed 模式時 server 無從得知晶片狀態,留著會把上層
       // POST 的資料全部丟掉;切到 serial 則由開串口時的自動 init 重新決定。
       engine.chipAsleep = false;
+      // AGC 只在 serial 模式開(feed 模式沒有串口,LED 寫入送不出去)
+      engine.agcEnabled = next is SerialSource;
 
       try {
         await next.start();
@@ -844,6 +958,7 @@ class ApiServer {
         final (ezh, een) = _biError(
             '❌ 切換到 $want 失敗', 'switch to $want failed', e);
         _log('$ezh → 退回 feed 模式', '$een -> falling back to feed mode');
+        engine.agcEnabled = false;
         _source = HttpFeedSource();
         await _source.start();
         await _json(

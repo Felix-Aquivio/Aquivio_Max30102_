@@ -34,6 +34,140 @@ abstract class VitalsEngine {
   /// [initialized] = 這次指令包含 init(晶片重新開始採樣)。
   void afterChipCommand({required bool initialized});
 
+  // ══════════════════════════════════════════════════════════════════
+  // AGC(LED 電流自動調整,0.0.0.12)
+  // ══════════════════════════════════════════════════════════════════
+
+  /// 核心的 AGC 狀態機(對外 `agc` 區塊、`GET /chip` 比對 LED 電流用)。
+  Max30102Agc get agc;
+
+  /// 鎖定後該不該讀回 LED 暫存器(韌體自救偵測)。回傳要讀的暫存器;null = 還不用。
+  int? agcReadbackDue();
+
+  /// READ_REG 的回覆 → 與鎖定值不符就排進 [takeLedWrites]。
+  void agcOnReadback(int reg, int value);
+
+  /// AGC 開關。**只有 serial 模式能開** —— server 自己握著串口,寫入才送得出去;
+  /// feed 模式沒有串口,開著的話 AGC 調了也沒人送,一定失敗。由 ApiServer 在換來源時設定。
+  set agcEnabled(bool on) => config.agcEnabled = on;
+
+  /// 核心交出、還沒送出去的 LED 寫入。
+  final List<K2LedWrite> _ledOut = [];
+
+  /// 取走待送的 LED 寫入(SerialSource 收到 FIFO 回應、核心算完之後馬上送)。
+  List<K2LedWrite> takeLedWrites() {
+    final w = List.of(_ledOut);
+    _ledOut.clear();
+    return w;
+  }
+
+  /// 上一次寫進日誌的 AGC 狀態 / 補寫次數(只在變化時寫一行)。
+  K2AgcState _agcLogged = K2AgcState.idle;
+  int _fwLogged = 0;
+
+  /// 核心這一批交出的 LED 寫入排進佇列,並把 AGC 狀態的變化寫進日誌。
+  void _afterFeed(K2FeedResult r) {
+    _ledOut.addAll(r.ledWrites);
+    _logAgc();
+  }
+
+  /// 晶片 init / reset、切換來源之後:韌體已把 LED 寫回 0x24(或關燈),
+  /// 還沒送的寫入作廢;日誌基準對齊核心現況(fixed30 的失敗狀態會保留到 init)。
+  void _resetAgcLink() {
+    _ledOut.clear();
+    _agcLogged = agc.state;
+    _fwLogged = agc.fwRecoverCount;
+  }
+
+  static String _ledStr(int v) =>
+      '0x${v.toRadixString(16).padLeft(2, '0')}(${(v * 0.2).toStringAsFixed(1)} mA)';
+  static String _pctStr(double? p) =>
+      p == null ? '—' : '${p.toStringAsFixed(1)}%';
+
+  /// 一步裡的一路:`0x24 30.1% → 0x42`(丟掉的批讀數印 —;沒寫入就沒有箭頭)。
+  static String _stepStr(int led, double? pct, int? set) =>
+      '0x${led.toRadixString(16).padLeft(2, '0')} ${_pctStr(pct)}'
+      '${set == null ? '' : ' → 0x${set.toRadixString(16).padLeft(2, '0')}'}';
+
+  void _logAgc() {
+    final a = agc;
+    if (a.fwRecoverCount > _fwLogged) {
+      _log(
+          '⚠ AGC:讀回的 LED 電流與鎖定值不符(韌體自救?)→ 已寫回 '
+              'IR ${_ledStr(a.ledIr)}、RED ${_ledStr(a.ledRed)}(第 ${a.fwRecoverCount} 次)',
+          'AGC: LED current read back differs from the locked value (firmware '
+              'self-heal?) -> rewritten (#${a.fwRecoverCount})');
+    }
+    _fwLogged = a.fwRecoverCount;
+
+    final s = a.state;
+    if (s == _agcLogged) return;
+    _agcLogged = s;
+    switch (s) {
+      case K2AgcState.adjusting:
+        _log('🔆 AGC 開始調整(目標 ${config.agcLoPct}~${config.agcHiPct}%)',
+            'AGC adjusting (target ${config.agcLoPct}-${config.agcHiPct}%)');
+      case K2AgcState.locked:
+        final sec = ((a.lockMs ?? 0) / 1000).toStringAsFixed(1);
+        _log(
+            '🔆 AGC 鎖定:IR ${_ledStr(a.ledIr)} ${_pctStr(a.dcIrPct)}、'
+                'RED ${_ledStr(a.ledRed)} ${_pctStr(a.dcRedPct)},用時 $sec s',
+            'AGC locked: IR ${_ledStr(a.ledIr)} ${_pctStr(a.dcIrPct)}, '
+                'RED ${_ledStr(a.ledRed)} ${_pctStr(a.dcRedPct)}, took $sec s');
+      case K2AgcState.failed:
+        _log(
+            '⚠ AGC 失敗:${a.failReason?.name}'
+                '(${config.agcTimeoutMs} ms 內沒進 ${config.agcLoPct}~${config.agcHiPct}%),LED 已寫回 0x24。過程:',
+            'AGC failed: ${a.failReason?.name} (not within '
+                '${config.agcLoPct}-${config.agcHiPct}% in ${config.agcTimeoutMs} ms); '
+                'LEDs restored to 0x24. Steps:');
+        for (final t in a.trace) {
+          _log('   +${(t.ms / 1000).toStringAsFixed(1)}s '
+              'IR ${_stepStr(t.irLed, t.irPct, t.irSet)} / '
+              'RED ${_stepStr(t.redLed, t.redPct, t.redSet)}');
+        }
+      case K2AgcState.idle:
+        break; // 手指離開 / init:每次量測都會發生,不寫
+    }
+  }
+
+  /// `agc` 區塊(`/vitals` 與 `/stream` 都有,兩種計算模式都有)。AGC 的資訊全部放這裡。
+  ///   · `state`          —— idle / adjusting / locked / failed(feed 模式固定 idle)
+  ///   · `ledIr` `ledRed` —— 目前的暫存器值 0~255(核心標籤 ir / red 那一路)
+  ///   · `dcIrPct` `dcRedPct` —— 最近一批平均 ADC,佔滿刻度 %(沒手指 = null)
+  ///   · `failReason`     —— agcFailedIr / agcFailedRed / agcFailedBoth(只有 failed 時有值)
+  ///   · `fwRecoverCount` —— 鎖定後偵測到 LED 被改回(韌體自救)、補寫的次數
+  ///   · `loPct` `hiPct`  —— 目標帶(佔滿刻度 %),給畫面判斷讀數有沒有落在範圍內
+  ///   · `lockMs`         —— 從開始調整到鎖定花了多久(ms);還沒鎖定 = null
+  ///   · `steps`          —— 這一次的調整過程,每批一筆(保留到下一次開始 / 手指離開 / init):
+  ///                         `{ms, ir: {led, pct, set}, red: {led, pct, set}}`
+  ///                         led = 這批讀數用的電流;pct = 讀數(寫入後丟掉的批 = null);
+  ///                         set = 這批寫入的新值(沒寫 = null)
+  Map<String, dynamic> agcJson() {
+    final a = agc;
+    double? r1(double? v) => v == null ? null : (v * 10).roundToDouble() / 10;
+    return {
+      'state': a.state.name,
+      'ledIr': a.ledIr,
+      'ledRed': a.ledRed,
+      'dcIrPct': r1(a.dcIrPct),
+      'dcRedPct': r1(a.dcRedPct),
+      'failReason': a.failReason?.name,
+      'fwRecoverCount': a.fwRecoverCount,
+      'loPct': config.agcLoPct,
+      'hiPct': config.agcHiPct,
+      'lockMs': a.lockMs,
+      'steps': [
+        for (final t in a.trace)
+          {
+            'ms': t.ms,
+            'ir': {'led': t.irLed, 'pct': r1(t.irPct), 'set': t.irSet},
+            'red': {'led': t.redLed, 'pct': r1(t.redPct), 'set': t.redSet},
+          },
+      ],
+    };
+  }
+
   /// 波形保留上限(筆)。超過就從頭裁掉。
   final int _waveCap;
 

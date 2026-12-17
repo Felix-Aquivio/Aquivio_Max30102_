@@ -153,7 +153,19 @@ class Max30102Config {
   ///
   /// 單位與 [HrSpo2Result.irDc] 相同 —— 想調門檻就先看那個實際讀數。
   /// IR 是 18-bit,值域 0~262143;**設超過 262143 就永遠偵測不到手指**(畫面全空)。
+  ///
+  /// 適用:等手指、空轉、AGC 調整期間,以及 AGC 關閉時的整段量測(LED 都在基準 0x24)。
+  /// AGC 鎖定之後改用 [fingerOffThresholdLocked](電流已拉高,沒手指的讀數也跟著放大)。
+  /// 預設 30000:`0x24` 下沒手指實測 8000~11000(公司),約 3 倍餘裕。
   int fingerThreshold;
+
+  /// **AGC 鎖定之後**判斷手指離開的門檻(IR 平均)。預設 50000。
+  ///
+  /// 鎖定時 DC 已被拉到 50~60% 滿刻度(約 13~16 萬),遠高於它;沒手指的讀數會隨電流放大,
+  /// 用 30000 的話電流拉到 2~3 倍時就可能判不出手指離開。
+  /// ⚠️ 電流超過約 `0xA4`(基準的 4.5 倍)時,沒手指的讀數(11000 × 4.5)也會到 5 萬 ——
+  ///    量測中手指離開可能判不出來。上限照規格仍是 0xFF,留待上機觀察(見 agc計畫.md)。
+  int fingerOffThresholdLocked;
 
   /// 谷顯著度門檻 = promRatio × 第 70 百分位。越小越容易收進較矮的谷。
   ///
@@ -185,8 +197,45 @@ class Max30102Config {
   ///     破壞 AC 幅度,SpO2 直接失效(波形上看得出頂部被切平)。
   ///
   /// 所以調 LED 電流比較接近「重新校正硬體」而不是「調一個參數」。
+  ///
+  /// ⚠️ [agcEnabled] 開著時,實際電流由 AGC 每次量測自己調(見 `Max30102Agc`),
+  ///    這兩個欄位只在 AGC 關閉時代表硬體實況。
   int ledCurrentRed;
   int ledCurrentIr;
+
+  // ── AGC(LED 電流自動調整,0.0.0.12;計畫見 aidocs/plan/agc計畫.md)──────────
+
+  /// **AGC 開關**。預設 false:交接核心的通用行為不變(同 [resetOnFingerOff])。
+  ///
+  /// 只有「呼叫端真的會把 `K2FeedResult.ledWrites` 送給 MCU」時才能開 ——
+  /// App 與 server 的 serial 模式明確打開;feed 模式(server 沒有串口)、快照重放、
+  /// 測試保持關閉:那些路徑的資料不會對 LED 寫入起反應,開著 AGC 一定失敗。
+  bool agcEnabled;
+
+  /// 目標帶下限 / 上限(佔 ADC 滿刻度 %)。預設 50 / 60。
+  int agcLoPct;
+  int agcHiPct;
+
+  /// 按比例重算時瞄準的 %(新電流 = 目前電流 × 瞄準點 ÷ 實測)。預設 55(目標帶中間)。
+  int agcAimPct;
+
+  /// 一次達標的長度(ms,真實時鐘)。這段期間每一批都在範圍內才算 1 次。預設 400。
+  int agcWindowMs;
+
+  /// 連續達標幾次鎖定。預設 3(= 1.2 秒,心率 50 以上至少跨過一整拍)。
+  int agcHitsToLock;
+
+  /// AGC 時限(ms,真實時鐘,從空轉結束起算)。3 秒 + 延長 2 秒 = 預設 5000,
+  /// 超過還沒鎖定就判失敗。
+  int agcTimeoutMs;
+
+  /// AGC 可用的電流範圍(暫存器值)。預設 0x01~0xFF(0x00 = 燈滅,不給 AGC 用)。
+  /// datasheet Table 8:每格 0.2 mA,0xFF = 51.0 mA(typical,每顆差異可以很大)。
+  int agcLedMin;
+  int agcLedMax;
+
+  /// 鎖定後讀回 LED 暫存器的間隔(ms;兩顆輪流)。偵測韌體自救把電流打回 0x24。預設 1000。
+  int agcReadbackMs;
 
   /// 補漏拍(search-back):預設關(寧缺勿假)。
   bool searchBackEnabled;
@@ -256,7 +305,22 @@ class Max30102Config {
   final int channelMode;
 
   Max30102Config({
-    this.fingerThreshold = 50000,
+    // 〔0.0.0.12 舊值 50000 → 30000:冬天展場常有人 DC 卡在 3~5 萬,永遠過不了門檻、
+    //   量不到;0x24 下沒手指實測 8000~11000,30000 仍有約 3 倍餘裕。
+    //   AGC 鎖定後改用 fingerOffThresholdLocked(50000)。〕
+    // this.fingerThreshold = 50000,
+    this.fingerThreshold = 30000,
+    this.fingerOffThresholdLocked = 50000,
+    this.agcEnabled = false,
+    this.agcLoPct = 50,
+    this.agcHiPct = 60,
+    this.agcAimPct = 55,
+    this.agcWindowMs = 400,
+    this.agcHitsToLock = 3,
+    this.agcTimeoutMs = 5000,
+    this.agcLedMin = 0x01,
+    this.agcLedMax = 0xFF,
+    this.agcReadbackMs = 1000,
     this.hrMin = 30,
     this.hrMax = 240,
     this.promRatio = 0.5,

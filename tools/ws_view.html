@@ -1,0 +1,991 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MAX30102 WS 檢視器</title>
+<!--
+  MAX30102 server 的 WS /stream 檢視器（除錯用）
+
+  用法：把這個檔案複製到任何一台機器，用瀏覽器直接打開（file:// 就可以），
+        不需要 http server、不需要 node、沒有任何外部資源。
+
+  · 同一台機器看     → ws://localhost:8770/stream（預設值）
+  · 從別台機器看     → ws://<server那台的IP>:8770/stream
+                        （Linux 有 ufw 的話要 sudo ufw allow 8770/tcp）
+
+  ⚠ 從 https:// 的頁面連 ws:// 會被瀏覽器當成 mixed content 擋掉。
+    用 file:// 或 http:// 打開本檔則沒有這個問題。
+
+  WebSocket 不受 CORS 限制，所以網頁檔放在哪台機器都不影響能不能連。
+
+  對應 server 0.0.0.12-fixed30s：
+  · 連上後另外問一次 GET /health，顯示 server 版本 / 進料模式 / 計算模式
+    （server 有開 CORS，file:// 打開也問得到；問不到不影響 WS）
+  · AGC 區塊：agc.state、兩路電流、兩路 DC、鎖定用時、失敗原因、韌體自救補寫次數、
+    調整過程（agc.steps，每批一列）、AGC 訊息（開始 / 每次寫入 / 鎖定 / 失敗 / 回到待命）
+  · 舊版 server（沒有 agc 區塊）照樣能看，AGC 區塊會標示「這版沒有」
+  · 「reset」「init」兩顆按鈕：直接打 server 的 POST /chip/reset、/chip/init（同站台的流程：
+    量完 reset 關燈、下一位開始前 init）。固定 30 秒模式出結果後會鎖住，要 init 才會開始下一次。
+-->
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel2: #1c232c;
+    --line: #30363d;
+    --fg: #c9d1d9;
+    --dim: #8b949e;
+    --blue: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 12px;
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.5 "Segoe UI", "Noto Sans TC", system-ui, sans-serif;
+  }
+  h1 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
+  h1 span { color: var(--dim); font-weight: 400; font-size: 12px; margin-left: 8px; }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+
+  /* ── 連線列 ── */
+  .conn { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .conn input[type=text] {
+    flex: 1 1 260px; min-width: 0;
+    background: var(--bg); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 4px;
+    padding: 6px 8px; font-family: ui-monospace, Consolas, monospace; font-size: 13px;
+  }
+  button {
+    background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 4px;
+    padding: 6px 14px; cursor: pointer; font-size: 13px;
+  }
+  button:hover { border-color: var(--blue); }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover { background: #2b7bf3; }
+  button.warn { color: var(--amber); }
+  button:disabled { opacity: .45; cursor: default; }
+  button:disabled:hover { border-color: var(--line); }
+  #chipMsg { font-size: 12px; color: var(--dim); }
+  #chipMsg.ok { color: var(--green); }
+  #chipMsg.warn { color: var(--amber); }
+  #chipMsg.err { color: var(--red); }
+  label.cb { display: flex; align-items: center; gap: 5px; color: var(--dim); cursor: pointer; white-space: nowrap; }
+
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); flex: 0 0 auto; }
+  .dot.on  { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.try { background: var(--amber); }
+  .dot.err { background: var(--red); }
+  #connMsg { color: var(--dim); font-size: 12px; }
+
+  /* ── 狀態磚 ── */
+  .tiles { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tile {
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 5px;
+    padding: 6px 10px; min-width: 92px;
+  }
+  .tile .k { color: var(--dim); font-size: 11px; text-transform: none; }
+  .tile .v {
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 17px; font-weight: 600; line-height: 1.3;
+  }
+  .tile .v.sm { font-size: 13px; font-weight: 500; }
+  .v.blue { color: var(--blue); }
+  .v.green { color: var(--green); }
+  .v.amber { color: var(--amber); }
+  .v.red { color: var(--red); }
+  .v.purple { color: var(--purple); }
+  .v.off { color: var(--dim); }
+
+  .sec { color: var(--dim); font-size: 11px; margin: 0 0 6px; letter-spacing: .04em; }
+
+  /* ── 波形 ── */
+  .chartbox { position: relative; }
+  .chartbox .cap {
+    position: absolute; top: 4px; left: 8px; z-index: 2;
+    color: var(--dim); font-size: 11px; pointer-events: none;
+  }
+  canvas { display: block; width: 100%; height: 170px; border-radius: 4px; background: #0a0d12; }
+  canvas.raw { height: 110px; }
+
+  /* ── JSON / 日誌 ── */
+  details { margin-bottom: 10px; }
+  summary {
+    cursor: pointer; color: var(--dim); font-size: 12px;
+    padding: 6px 0; user-select: none;
+  }
+  summary:hover { color: var(--fg); }
+  pre {
+    margin: 0; max-height: 360px; overflow: auto;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 4px;
+    padding: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+    white-space: pre; color: var(--fg);
+  }
+  #log { max-height: 220px; }
+  #log .t, #agcLog .t { color: var(--dim); }
+  #log .w, #agcLog .w { color: var(--amber); }
+  #log .e, #agcLog .e { color: var(--red); }
+  #log .g, #agcLog .g { color: var(--green); }
+  #log .b, #agcLog .b { color: var(--blue); }
+
+  .note { color: var(--dim); font-size: 11px; margin-top: 8px; }
+
+  /* ── 結果快照 ── */
+  .snap {
+    border: 1px solid var(--line); border-left: 3px solid var(--green);
+    border-radius: 5px; padding: 8px 10px; margin-bottom: 8px;
+    background: var(--panel2);
+  }
+  .snaphd {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-bottom: 8px; font-size: 12px; color: var(--fg);
+  }
+  .snaphd .who { font-weight: 600; }
+  .snaphd .when { color: var(--dim); }
+  .snaphd button { padding: 3px 10px; font-size: 12px; margin-left: auto; }
+  .snap .tile { background: var(--panel); }
+  .snap pre { max-height: 260px; }
+
+  /* ── server 資訊（/health）── */
+  #srvInfo { color: var(--dim); font-size: 12px; font-family: ui-monospace, Consolas, monospace; }
+  #srvInfo.ok { color: var(--purple); }
+  #srvInfo.warn { color: var(--amber); }
+
+  /* ── AGC ── */
+  .agcgrid {
+    display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 10px; margin-top: 10px;
+  }
+  @media (max-width: 900px) { .agcgrid { grid-template-columns: minmax(0, 1fr); } }
+  .tblwrap { max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }
+  table.agc {
+    border-collapse: collapse; width: 100%;
+    font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+  }
+  table.agc th, table.agc td {
+    padding: 3px 8px; text-align: right; white-space: nowrap; border-bottom: 1px solid #1f2630;
+  }
+  table.agc th { position: sticky; top: 0; background: var(--panel2); color: var(--dim); font-weight: 500; }
+  table.agc th.grp { text-align: center; }
+  table.agc td.in { color: var(--green); }
+  table.agc td.out { color: var(--amber); }
+  table.agc td.skip { color: var(--dim); }
+  table.agc td.set { color: var(--blue); font-weight: 600; }
+  #agcLog { max-height: 260px; }
+</style>
+</head>
+<body>
+
+<h1>MAX30102 WS 檢視器<span>GET ws://&lt;host&gt;:8770/stream</span></h1>
+
+<!-- ───────── 連線 ───────── -->
+<div class="panel conn">
+  <span class="dot" id="dot"></span>
+  <input type="text" id="url" value="ws://localhost:8770/stream" spellcheck="false">
+  <button class="primary" id="btn">連線</button>
+  <button class="warn" id="btnReset" title="POST /chip/reset：晶片關燈休眠（量完用），要再 init 才會恢復採樣">reset</button>
+  <button id="btnInit" title="POST /chip/init：晶片初始化、清掉上一次的結果（下一位開始前用）">init</button>
+  <span id="chipMsg"></span>
+  <label class="cb"><input type="checkbox" id="auto" checked> 自動重連</label>
+  <label class="cb"><input type="checkbox" id="showRaw" checked> 顯示 raw_wave</label>
+  <button id="clear">清除</button>
+  <span id="connMsg">尚未連線</span>
+  <span id="srvInfo">server：—</span>
+</div>
+
+<!-- ───────── 狀態 ───────── -->
+<div class="panel">
+  <div class="sec">狀態</div>
+  <div class="tiles">
+    <div class="tile"><div class="k">phase</div><div class="v sm off" id="t_phase">—</div></div>
+    <div class="tile"><div class="k">remainingSec</div><div class="v off" id="t_rem">—</div></div>
+    <div class="tile"><div class="k">fingerPresent</div><div class="v sm off" id="t_finger">—</div></div>
+    <div class="tile"><div class="k">settling</div><div class="v sm off" id="t_settle">—</div></div>
+    <div class="tile"><div class="k">sqiOk</div><div class="v sm off" id="t_sqi">—</div></div>
+    <div class="tile"><div class="k">calcMode</div><div class="v sm off" id="t_mode">—</div></div>
+    <div class="tile"><div class="k">channelOrient</div><div class="v sm off" id="t_orient">—</div></div>
+    <div class="tile"><div class="k">abortReason</div><div class="v sm off" id="t_abort">—</div></div>
+    <div class="tile"><div class="k">totalSamples</div><div class="v sm off" id="t_total">—</div></div>
+  </div>
+</div>
+
+<!-- ───────── AGC（server 0.0.0.12 起）───────── -->
+<div class="panel">
+  <div class="sec">AGC —— LED 電流自動調整（server 0.0.0.12 起；只在 serial 模式運作）<span id="agcBand"></span></div>
+  <div class="tiles">
+    <div class="tile"><div class="k">agc.state</div><div class="v sm off" id="a_state">—</div></div>
+    <div class="tile"><div class="k">IR 電流 ledIr</div><div class="v sm off" id="a_ledIr">—</div></div>
+    <div class="tile"><div class="k">RED 電流 ledRed</div><div class="v sm off" id="a_ledRed">—</div></div>
+    <div class="tile"><div class="k">IR DC dcIrPct</div><div class="v off" id="a_dcIr">—</div></div>
+    <div class="tile"><div class="k">RED DC dcRedPct</div><div class="v off" id="a_dcRed">—</div></div>
+    <div class="tile"><div class="k">鎖定用時 lockMs</div><div class="v off" id="a_lock">—</div></div>
+    <div class="tile"><div class="k">failReason</div><div class="v sm off" id="a_fail">—</div></div>
+    <div class="tile"><div class="k">韌體自救補寫 fwRecoverCount</div><div class="v off" id="a_fw">—</div></div>
+  </div>
+  <div class="agcgrid">
+    <div>
+      <div class="sec">調整過程 agc.steps<span id="agcStepsCap"></span></div>
+      <div class="tblwrap" id="agcWrap">
+        <table class="agc">
+          <thead>
+            <tr><th></th><th class="grp" colspan="3">IR</th><th class="grp" colspan="3">RED</th></tr>
+            <tr><th>時間</th><th>電流</th><th>DC</th><th>寫入</th><th>電流</th><th>DC</th><th>寫入</th></tr>
+          </thead>
+          <tbody id="agcBody"></tbody>
+        </table>
+      </div>
+      <div class="note">
+        每列 = 一批（約 0.1 秒）。電流 = 這批讀數用的值；DC 綠 = 落在目標帶、橘 = 帶外、
+        「丟」= 寫入後丟掉的批（混有寫入前的樣本，不看）；寫入 = 這批決定的新值。
+        手指離開 / init 後 server 會清掉過程，這裡保留上一次的給人看。
+      </div>
+    </div>
+    <div>
+      <div class="sec">AGC 訊息</div>
+      <pre id="agcLog"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- ───────── 結果 ───────── -->
+<div class="panel">
+  <div class="sec">結果（量測未完成時固定 null）</div>
+  <div class="tiles">
+    <div class="tile"><div class="k">bpm</div><div class="v off" id="t_bpm">—</div></div>
+    <div class="tile"><div class="k">spo2</div><div class="v off" id="t_spo2">—</div></div>
+    <div class="tile"><div class="k">confidence</div><div class="v sm off" id="t_conf">—</div></div>
+    <div class="tile"><div class="k">mean_hr</div><div class="v off" id="t_mhr">—</div></div>
+    <div class="tile"><div class="k">rmssd</div><div class="v off" id="t_rmssd">—</div></div>
+    <div class="tile"><div class="k">sdnn</div><div class="v off" id="t_sdnn">—</div></div>
+    <div class="tile"><div class="k">pnn50</div><div class="v off" id="t_pnn">—</div></div>
+    <div class="tile"><div class="k">hrvScore</div><div class="v off" id="t_score">—</div></div>
+    <div class="tile"><div class="k">beats</div><div class="v off" id="t_beats">—</div></div>
+  </div>
+</div>
+
+<!-- ───────── 結果快照 ───────── -->
+<div class="panel">
+  <div class="sec">
+    結果快照 —— <code>phase</code> 第一次變成 <code>done</code> 的那一包會留在這裡，
+    不會被後續封包或 init 蓋掉（28 秒提早結束的那次也算）
+  </div>
+  <div id="snapWrap"><div class="note">尚未收到結果。</div></div>
+</div>
+
+<!-- ───────── 波形 ───────── -->
+<div class="panel">
+  <div class="sec">波形（<code>wave</code> = 找谷用的帶通線，落後約 1.5 秒；保留最近 30 秒）</div>
+  <div class="chartbox">
+    <div class="cap" id="capDet">wave · 等待資料…</div>
+    <canvas id="cvDet"></canvas>
+  </div>
+  <div class="chartbox" id="rawBox" style="margin-top:8px">
+    <div class="cap" id="capRaw">raw_wave · 等待資料…</div>
+    <canvas id="cvRaw" class="raw"></canvas>
+  </div>
+  <div class="note">
+    封包 <b id="nPkt">0</b> 包 ·
+    斷層重接 <b id="nGap">0</b> 次 ·
+    緩衝 <b id="nBuf">0</b> 筆 ·
+    最後一包 <b id="tLast">—</b>
+  </div>
+</div>
+
+<!-- ───────── 原始 JSON ───────── -->
+<details open>
+  <summary>最後一包 JSON（波形陣列以筆數代替）</summary>
+  <pre id="json">（尚無資料）</pre>
+</details>
+
+<details>
+  <summary>事件日誌</summary>
+  <pre id="log"></pre>
+</details>
+
+<script>
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+
+// ── 常數 ─────────────────────────────────────────────────────────
+const FS_FALLBACK = 100;   // 封包沒帶 fs 時的取樣率
+const CAP = 3000;          // 波形緩衝上限（30 秒 @ 100Hz）
+const LOG_MAX = 300;
+
+// ── 連線狀態 ─────────────────────────────────────────────────────
+let ws = null;
+let manualClose = false;
+let retryTimer = null;
+let retryStep = 0;
+
+// ── 波形緩衝（絕對索引 + 兩條線）────────────────────────────────
+let fs = FS_FALLBACK;
+let waveBase = 0;      // det[0] 的絕對位置
+let waveNext = null;   // 預期下一包的 firstAbs
+let det = [];          // wave.irTrim     （帶通線，約以 0 為中心）
+let raw = [];          // raw_wave.irTrim（帶 DC）
+let nPkt = 0, nGap = 0;
+
+// ── 結果快照 ─────────────────────────────────────────────────────
+// server 出結果後會每包重複帶同一份，直到收到 init；但畫面上的即時磚塊
+// 會被後面的封包蓋掉（init 之後結果就變 null）。所以 phase 第一次變成
+// done 的那一包整包留在這裡，不受後續封包影響。
+let lastPhase = null;
+const snaps = [];      // 最新的在最前面
+
+// ── 日誌 ─────────────────────────────────────────────────────────
+const logLines = [];
+function log(msg, cls) {
+  const t = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+  logLines.push('<span class="t">' + t + '</span>  <span class="' + (cls || '') + '">' + esc(msg) + '</span>');
+  if (logLines.length > LOG_MAX) logLines.splice(0, logLines.length - LOG_MAX);
+  const el = $('log');
+  el.innerHTML = logLines.join('\n');
+  el.scrollTop = el.scrollHeight;
+}
+function esc(s) {
+  return String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+}
+
+// ── 連線 / 斷線 ──────────────────────────────────────────────────
+function setDot(cls, msg) {
+  $('dot').className = 'dot' + (cls ? ' ' + cls : '');
+  $('connMsg').textContent = msg;
+}
+
+function connect() {
+  const url = $('url').value.trim();
+  if (!url) { log('連線位址是空的', 'e'); return; }
+  manualClose = false;
+  clearTimeout(retryTimer);
+
+  try {
+    ws = new WebSocket(url);
+  } catch (err) {
+    setDot('err', '位址格式錯誤');
+    log('new WebSocket 失敗：' + err.message, 'e');
+    return;
+  }
+
+  setDot('try', '連線中…');
+  $('btn').textContent = '斷線';
+
+  ws.onopen = () => {
+    retryStep = 0;
+    setDot('on', '已連線 ' + url);
+    log('已連線 ' + url, 'g');
+    fetchHealth(url);
+  };
+
+  ws.onmessage = (ev) => {
+    let p;
+    try {
+      p = JSON.parse(ev.data);
+    } catch (err) {
+      log('JSON 解析失敗：' + err.message, 'e');
+      return;
+    }
+    onPacket(p);
+  };
+
+  ws.onerror = () => {
+    // onerror 的事件物件不帶原因（瀏覽器刻意不給），詳細只能看 onclose 的 code
+    setDot('err', '連線錯誤');
+  };
+
+  ws.onclose = (ev) => {
+    ws = null;
+    $('btn').textContent = '連線';
+    const why = 'code=' + ev.code + (ev.reason ? ' ' + ev.reason : '');
+    if (manualClose) {
+      setDot('', '已斷線');
+      log('手動斷線', 'w');
+      return;
+    }
+    log('連線中斷（' + why + '）', 'w');
+    if ($('auto').checked) scheduleRetry();
+    else setDot('err', '已中斷（' + why + '）');
+  };
+}
+
+function scheduleRetry() {
+  // 1s → 2s → 3s → 5s → 5s …（上限 5 秒；這是本機除錯工具，不需要長退避）
+  const waits = [1000, 2000, 3000, 5000];
+  const wait = waits[Math.min(retryStep, waits.length - 1)];
+  retryStep++;
+  setDot('try', Math.round(wait / 1000) + ' 秒後重試…');
+  retryTimer = setTimeout(connect, wait);
+}
+
+function disconnect() {
+  manualClose = true;
+  clearTimeout(retryTimer);
+  if (ws) ws.close();
+  else { setDot('', '已斷線'); $('btn').textContent = '連線'; }
+}
+
+$('btn').onclick = () => { if (ws) disconnect(); else connect(); };
+$('url').onkeydown = (e) => { if (e.key === 'Enter' && !ws) connect(); };
+$('auto').onchange = () => { if (!$('auto').checked) clearTimeout(retryTimer); };
+$('showRaw').onchange = () => {
+  $('rawBox').hidden = !$('showRaw').checked;
+  draw();
+};
+$('clear').onclick = () => {
+  resetBuffers();
+  resetAgc();
+  logLines.length = 0;
+  $('log').innerHTML = '';
+  $('json').textContent = '（尚無資料）';
+  draw();
+};
+
+function resetBuffers() {
+  det = []; raw = []; waveNext = null; waveBase = 0;
+  nPkt = 0; nGap = 0;
+  $('nPkt').textContent = '0';
+  $('nGap').textContent = '0';
+  $('nBuf').textContent = '0';
+  $('tLast').textContent = '—';
+}
+
+// ── 一包進來 ─────────────────────────────────────────────────────
+function onPacket(p) {
+  nPkt++;
+  appendWave(p.wave, p.raw_wave);
+  renderState(p);
+  renderAgc(p);
+  renderResult(p);
+  renderJson(p);
+  checkSnapshot(p);
+
+  $('nPkt').textContent = nPkt;
+  $('nGap').textContent = nGap;
+  $('nBuf').textContent = det.length;
+  $('tLast').textContent = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+  draw();
+}
+
+// 增量波形：firstAbs 接不上就整段重接（與 server 的規則一致，不硬接）
+function appendWave(w, rw) {
+  if (!w || !Array.isArray(w.irTrim)) return;
+  if (typeof w.fs === 'number' && w.fs > 0) fs = w.fs;
+
+  const first = w.firstAbs;
+  const n = w.irTrim.length;
+  if (n === 0) return;
+
+  if (waveNext === null || first !== waveNext) {
+    if (waveNext !== null) {
+      nGap++;
+      log('波形斷層：收到 firstAbs=' + first + '，預期 ' + waveNext + ' → 整段重接', 'w');
+    }
+    det = []; raw = []; waveBase = first;
+  }
+
+  for (let i = 0; i < n; i++) det.push(w.irTrim[i]);
+  const rv = (rw && Array.isArray(rw.irTrim)) ? rw.irTrim : null;
+  if (rv) for (let i = 0; i < rv.length; i++) raw.push(rv[i]);
+  waveNext = first + n;
+
+  if (det.length > CAP) { const d = det.length - CAP; det.splice(0, d); waveBase += d; }
+  if (raw.length > CAP) raw.splice(0, raw.length - CAP);
+}
+
+// ── 磚塊 ─────────────────────────────────────────────────────────
+function tile(id, val, cls) {
+  const el = $(id);
+  const empty = (val === null || val === undefined || val === '');
+  el.textContent = empty ? '—' : val;
+  const keep = el.className.includes(' sm') ? 'v sm ' : 'v ';
+  el.className = keep + (empty ? 'off' : (cls || ''));
+}
+
+const PHASE_COLOR = { waiting: 'off', measuring: 'blue', done: 'green', aborted: 'red' };
+
+function renderState(p) {
+  tile('t_phase', p.phase, PHASE_COLOR[p.phase] || '');
+  tile('t_rem', p.remainingSec, 'amber');
+  tile('t_finger', bool(p.fingerPresent), p.fingerPresent ? 'green' : 'off');
+  tile('t_settle', bool(p.settling), p.settling ? 'amber' : 'off');
+  tile('t_sqi', bool(p.sqiOk), p.sqiOk ? 'green' : 'red');
+  tile('t_mode', p.calcMode, 'purple');
+  tile('t_orient', p.channelOrient, p.channelOrient === 'unknown' ? 'amber' : '');
+  tile('t_abort', p.abortReason, 'red');
+  tile('t_total', p.totalSamples, '');
+}
+
+function bool(v) {
+  if (v === null || v === undefined) return null;
+  return v ? 'true' : 'false';
+}
+
+const CONF_COLOR = { good: 'green', rough: 'amber', 'very rough': 'red' };
+
+function renderResult(p) {
+  const h = p.hrv || {};
+  const s = p.strapi || {};
+  tile('t_bpm', num(p.bpm, 1), 'blue');
+  tile('t_spo2', num(p.spo2, 0), 'blue');
+  tile('t_conf', s.confidence, CONF_COLOR[s.confidence] || '');
+  tile('t_mhr', num(h.meanHr, 1), '');
+  tile('t_rmssd', num(h.rmssd, 1), '');
+  tile('t_sdnn', num(h.sdnn, 1), '');
+  tile('t_pnn', num(h.pnn50, 1), '');
+  tile('t_score', num(h.hrvScore, 1), '');
+  tile('t_beats', h.beats, '');
+}
+
+function num(v, dp) {
+  if (typeof v !== 'number' || !isFinite(v)) return null;
+  return v.toFixed(dp);
+}
+
+// ── JSON 面板（波形陣列換成筆數，不然整個畫面被洗掉）────────────
+// 波形是增量的，對「這一次量測的結果」沒有意義，所以快照也用同一份處理。
+// agc.steps 在畫面上只顯示步數（上面的表格看得到全部）；快照 [keepSteps] = true 保留全部。
+function strip(p, keepSteps) {
+  const c = {};
+  for (const k in p) c[k] = p[k];
+  for (const k of ['wave', 'raw_wave']) {
+    if (c[k] && typeof c[k] === 'object') {
+      const o = {};
+      for (const kk in c[k]) o[kk] = c[k][kk];
+      if (Array.isArray(o.irTrim)) o.irTrim = '[ ' + o.irTrim.length + ' 筆 ]';
+      c[k] = o;
+    }
+  }
+  if (!keepSteps && c.agc && typeof c.agc === 'object' && Array.isArray(c.agc.steps)) {
+    const a = {};
+    for (const k in c.agc) a[k] = c.agc[k];
+    a.steps = '[ ' + a.steps.length + ' 步，見上方「調整過程」]';
+    c.agc = a;
+  }
+  return c;
+}
+
+function renderJson(p) {
+  $('json').textContent = JSON.stringify(strip(p, false), null, 2);
+}
+
+// ── 連線位址 → server 的 http 位址 ─────────────────────────────────
+// ws://host:port/stream → http://host:port/<path>（/health 與晶片指令共用）。格式錯誤會丟例外。
+function httpFromWs(wsUrl, path) {
+  const u = new URL(wsUrl);
+  u.protocol = (u.protocol === 'wss:') ? 'https:' : 'http:';
+  u.pathname = path;
+  u.search = '';
+  u.hash = '';
+  return u.toString();
+}
+
+// ── server 資訊（/health）─────────────────────────────────────────
+// WS 封包不帶版本號，連上之後另外問一次 /health（server 有開 CORS，file:// 也問得到）。
+// 問不到只是少了版本資訊，不影響 WS。
+function fetchHealth(wsUrl) {
+  const el = $('srvInfo');
+  let httpUrl;
+  try {
+    httpUrl = httpFromWs(wsUrl, '/health');
+  } catch (err) {
+    el.textContent = 'server：—';
+    el.className = '';
+    return;
+  }
+  fetch(httpUrl, { cache: 'no-store' })
+    .then((r) => r.json())
+    .then((h) => {
+      el.textContent = 'server v' + (h.version || '?') + ' · ' + (h.mode || '?') + ' · ' + (h.calcMode || '?');
+      el.className = 'ok';
+      log('server v' + h.version + '（進料 ' + h.mode + '，計算 ' + h.calcMode + '）', 'g');
+      if (h.mode !== 'serial') {
+        log('目前是 ' + h.mode + ' 模式：AGC 只在 serial 模式運作，agc.state 會固定 idle', 'w');
+      }
+    })
+    .catch(() => {
+      el.textContent = 'server：/health 取不到';
+      el.className = 'warn';
+    });
+}
+
+// ── 晶片指令（reset / init 按鈕 → POST /chip/reset、/chip/init）──────
+// 同站台的流程：量完 reset 關燈、下一位開始前 init（固定 30 秒模式出結果後鎖住，init 才解開）。
+// server 同一時間只接受一個晶片指令 → 送出到收到回應之前兩顆按鈕都停用。
+let chipBusy = false;
+
+function setChipBusy(on) {
+  chipBusy = on;
+  $('btnReset').disabled = on;
+  $('btnInit').disabled = on;
+}
+
+// 按鈕旁的簡短結果（完整內容寫進事件日誌）
+function chipMsg(text, cls) {
+  const el = $('chipMsg');
+  el.textContent = text;
+  el.className = cls || '';
+}
+
+function chipCmd(action) {
+  if (chipBusy) return;
+  let url;
+  try {
+    url = httpFromWs($('url').value.trim(), '/chip/' + action);
+  } catch (err) {
+    log('連線位址格式錯誤，無法送 ' + action, 'e');
+    chipMsg(action + ' ✗ 連線位址格式錯誤', 'err');
+    return;
+  }
+  setChipBusy(true);
+  log('送出 ' + action + ' → ' + url, '');
+  chipMsg(action + ' 送出中…', '');
+  fetch(url, { method: 'POST', cache: 'no-store' })
+    .then((r) => r.json().then((j) => ({ status: r.status, j: j })))
+    .then(({ status, j }) => {
+      if (j.ok && j.sent === false) {
+        log(action + '：server 是 feed 模式（沒有串口），指令沒有送到晶片', 'w');
+        chipMsg(action + '：feed 模式，沒有送到晶片', 'warn');
+      } else if (j.ok) {
+        if (action === 'reset') {
+          log('reset 完成 —— ' + (j.warningZh || '晶片休眠中，要再 init 才會恢復採樣'), 'g');
+          chipMsg('reset ✓ 晶片休眠中（要 init 才恢復）', 'ok');
+        } else {
+          log('init 完成 —— 可以放上手指開始下一次量測', 'g');
+          chipMsg('init ✓ 可以量下一次', 'ok');
+        }
+      } else {
+        const why = j.errorZh || j.error || '未知錯誤';
+        log(action + ' 失敗（HTTP ' + status + '）：' + why, 'e');
+        chipMsg(action + ' ✗ ' + why, 'err');
+      }
+    })
+    .catch((err) => {
+      log(action + ' 送不出去：' + err.message + '（server 有開嗎？）', 'e');
+      chipMsg(action + ' ✗ 送不出去（server 有開嗎？）', 'err');
+    })
+    .finally(() => setChipBusy(false));
+}
+
+$('btnReset').onclick = () => chipCmd('reset');
+$('btnInit').onclick = () => chipCmd('init');
+
+// ── AGC（server 0.0.0.12 起的 agc 區塊）───────────────────────────
+const AGC_COLOR = { idle: 'off', adjusting: 'amber', locked: 'green', failed: 'red' };
+const AGC_TILES = ['a_state', 'a_ledIr', 'a_ledRed', 'a_dcIr', 'a_dcRed', 'a_lock', 'a_fail', 'a_fw'];
+const AGC_LOG_MAX = 300;
+let agcPrev = null;        // 上一包的 agc（判斷狀態變化）
+let agcLastMs = -1;        // 這一次過程已寫進訊息的最後一步（ms）
+let agcShown = null;       // 表格顯示的那一次過程 { steps, state, failReason, lockMs, live }
+let agcBand = { lo: 50, hi: 60 };
+let agcMissingWarned = false;
+const agcLines = [];
+
+function hex(v) { return (typeof v === 'number') ? '0x' + v.toString(16).padStart(2, '0') : '—'; }
+function ma(v) { return (v * 0.2).toFixed(1) + 'mA'; }
+function ledTxt(v) { return (typeof v === 'number') ? hex(v) + ' · ' + ma(v) : null; }
+function pctTxt(v) { return (typeof v === 'number') ? v.toFixed(1) + '%' : null; }
+function inBand(v) { return typeof v === 'number' && v >= agcBand.lo && v <= agcBand.hi; }
+
+function agcLog(msg, cls) {
+  const t = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+  agcLines.push('<span class="t">' + t + '</span>  <span class="' + (cls || '') + '">' + esc(msg) + '</span>');
+  if (agcLines.length > AGC_LOG_MAX) agcLines.splice(0, agcLines.length - AGC_LOG_MAX);
+  const el = $('agcLog');
+  el.innerHTML = agcLines.join('\n');
+  el.scrollTop = el.scrollHeight;
+  log('AGC ' + msg, cls); // 事件日誌也留一份，與連線事件排在同一條時間軸
+}
+
+function resetAgc() {
+  agcPrev = null;
+  agcLastMs = -1;
+  agcShown = null;
+  agcLines.length = 0;
+  $('agcLog').innerHTML = '';
+  renderAgcTable();
+}
+
+function renderAgc(p) {
+  const a = p.agc;
+  if (!a || typeof a !== 'object') {
+    for (const id of AGC_TILES) tile(id, null);
+    $('agcBand').textContent = ' · 這版 server 沒有 agc 區塊（0.0.0.12 之前的版本）';
+    if (!agcMissingWarned) {
+      agcMissingWarned = true;
+      log('封包沒有 agc 區塊：server 是 0.0.0.12 之前的版本', 'w');
+    }
+    return;
+  }
+  if (typeof a.loPct === 'number' && typeof a.hiPct === 'number') {
+    agcBand = { lo: a.loPct, hi: a.hiPct };
+  }
+  $('agcBand').textContent = ' · 目標：兩路 DC 落在滿刻度 ' + agcBand.lo + '~' + agcBand.hi + '%';
+
+  tile('a_state', a.state, AGC_COLOR[a.state] || '');
+  tile('a_ledIr', ledTxt(a.ledIr), a.ledIr === 0x24 ? '' : 'blue');
+  tile('a_ledRed', ledTxt(a.ledRed), a.ledRed === 0x24 ? '' : 'blue');
+  tile('a_dcIr', pctTxt(a.dcIrPct), inBand(a.dcIrPct) ? 'green' : 'amber');
+  tile('a_dcRed', pctTxt(a.dcRedPct), inBand(a.dcRedPct) ? 'green' : 'amber');
+  tile('a_lock', (typeof a.lockMs === 'number') ? (a.lockMs / 1000).toFixed(1) + ' s' : null, 'green');
+  tile('a_fail', a.failReason, 'red');
+  tile('a_fw', a.fwRecoverCount, a.fwRecoverCount > 0 ? 'amber' : '');
+
+  agcMessages(a);
+  agcSteps(a);
+  agcPrev = a;
+}
+
+// AGC 訊息：從狀態變化與 steps 推出來（固定 30 秒模式每秒才推一包，
+// 中間每一步的寫入要從 steps 補回來，不能只看前後兩包的電流差）。
+function agcMessages(a) {
+  const ps = agcPrev ? agcPrev.state : 'idle';
+  const steps = Array.isArray(a.steps) ? a.steps : [];
+
+  // 新的一次過程：剛進入調整、或 server 已清掉（沒有步驟 / 時間倒退）
+  const lastMs = steps.length ? steps[steps.length - 1].ms : -1;
+  if ((a.state === 'adjusting' && ps !== 'adjusting') || !steps.length || lastMs < agcLastMs) {
+    agcLastMs = -1;
+  }
+
+  if (a.state === 'adjusting' && ps !== 'adjusting') {
+    agcLog('開始調整（目標 ' + agcBand.lo + '~' + agcBand.hi + '%）', '');
+  }
+
+  const part = (name, c) => (c && typeof c.set === 'number')
+    ? name + ' ' + hex(c.led) + '（' + (pctTxt(c.pct) || '—') + '）→ ' + hex(c.set) + '（' + ma(c.set) + '）'
+    : null;
+  for (const s of steps) {
+    if (s.ms <= agcLastMs) continue;
+    const w = [part('IR', s.ir), part('RED', s.red)].filter(Boolean);
+    if (w.length) agcLog('+' + (s.ms / 1000).toFixed(1) + 's 寫入 ' + w.join(' · '), 'b');
+  }
+  if (steps.length) agcLastMs = lastMs;
+
+  if (a.state === 'locked' && ps !== 'locked') {
+    agcLog('鎖定：IR ' + ledTxt(a.ledIr) + ' ' + (pctTxt(a.dcIrPct) || '—')
+      + ' · RED ' + ledTxt(a.ledRed) + ' ' + (pctTxt(a.dcRedPct) || '—')
+      + (typeof a.lockMs === 'number' ? ' · 用時 ' + (a.lockMs / 1000).toFixed(1) + 's' : ''), 'g');
+  }
+  if (a.state === 'failed' && ps !== 'failed') {
+    agcLog('失敗：' + (a.failReason || '?') + '（時限內沒調到目標帶，LED 已寫回 0x24）', 'e');
+  }
+  if (a.state === 'idle' && ps !== 'idle') {
+    agcLog('回到待命（手指離開，或晶片 reset / init）', 't');
+  }
+  if (agcPrev && typeof a.fwRecoverCount === 'number' && a.fwRecoverCount > agcPrev.fwRecoverCount) {
+    agcLog('⚠ 讀回的 LED 電流與鎖定值不符（韌體自救？）→ 已補寫（第 ' + a.fwRecoverCount + ' 次）', 'w');
+  }
+}
+
+// 調整過程表：server 有步驟就顯示這一次；被清掉（手指離開 / init）就保留上一次給人看。
+function agcSteps(a) {
+  const steps = Array.isArray(a.steps) ? a.steps : [];
+  if (steps.length) {
+    agcShown = { steps: steps, state: a.state, failReason: a.failReason, lockMs: a.lockMs, live: true };
+  } else if (agcShown) {
+    agcShown.live = false;
+  }
+  renderAgcTable();
+}
+
+function renderAgcTable() {
+  const body = $('agcBody');
+  const sh = agcShown;
+  if (!sh) {
+    body.innerHTML = '<tr><td colspan="7" class="skip" style="text-align:center">尚無 AGC 過程</td></tr>';
+    $('agcStepsCap').textContent = '';
+    return;
+  }
+  const outcome = sh.state === 'locked'
+    ? '鎖定' + (typeof sh.lockMs === 'number' ? ' ' + (sh.lockMs / 1000).toFixed(1) + 's' : '')
+    : (sh.state === 'failed' ? '失敗 ' + (sh.failReason || '') : sh.state);
+  $('agcStepsCap').textContent = (sh.live ? ' · 這一次' : ' · 上一次（已結束）')
+    + ' · ' + sh.steps.length + ' 批 · ' + outcome;
+
+  const cells = (c) => {
+    if (!c) return '<td></td><td></td><td></td>';
+    const hasPct = typeof c.pct === 'number';
+    const pctCls = !hasPct ? 'skip' : (inBand(c.pct) ? 'in' : 'out');
+    const hasSet = typeof c.set === 'number';
+    return '<td>' + hex(c.led) + '</td>'
+      + '<td class="' + pctCls + '">' + (hasPct ? c.pct.toFixed(1) + '%' : '丟') + '</td>'
+      + '<td class="' + (hasSet ? 'set' : '') + '">' + (hasSet ? '→ ' + hex(c.set) : '') + '</td>';
+  };
+  body.innerHTML = sh.steps.map((s) =>
+    '<tr><td>+' + (s.ms / 1000).toFixed(1) + 's</td>' + cells(s.ir) + cells(s.red) + '</tr>'
+  ).join('');
+  if (sh.live) {
+    const w = $('agcWrap');
+    w.scrollTop = w.scrollHeight; // 調整中跟著最新一列
+  }
+}
+
+// ── 結果快照 ─────────────────────────────────────────────────────
+// 觸發點是 phase 轉成 done 的**那一次轉換**，不是「phase 等於 done」——
+// 後者每秒都成立，會每秒存一份。28 秒提早結束走的也是 done，同樣會進來。
+function checkSnapshot(p) {
+  if (p.phase === 'done' && lastPhase !== 'done') {
+    snaps.unshift({ at: new Date(), p: p, json: JSON.stringify(strip(p, true), null, 2) });
+    renderSnaps();
+    log('結果到了 → 已存快照（第 ' + snaps.length + ' 次）', 'g');
+  }
+  // realtime 模式沒有 phase → 不更新、也不會觸發快照
+  if (p.phase !== undefined) lastPhase = p.phase;
+}
+
+function renderSnaps() {
+  const wrap = $('snapWrap');
+  if (!snaps.length) {
+    wrap.innerHTML = '<div class="note">尚未收到結果。</div>';
+    return;
+  }
+  const cell = (k, v, cls) =>
+    '<div class="tile"><div class="k">' + esc(k) + '</div>'
+    + '<div class="v sm ' + (v === null ? 'off' : (cls || '')) + '">'
+    + (v === null ? '—' : esc(v)) + '</div></div>';
+
+  wrap.innerHTML = snaps.map((s, i) => {
+    const h = s.p.hrv || {};
+    const st = s.p.strapi || {};
+    return '<div class="snap">'
+      + '<div class="snaphd">'
+      +   '<span class="who">第 ' + (snaps.length - i) + ' 次量測</span>'
+      +   '<span class="when">' + s.at.toLocaleString('zh-TW', { hour12: false }) + '</span>'
+      +   '<button class="dl" data-i="' + i + '">下載 JSON</button>'
+      + '</div>'
+      + '<div class="tiles">'
+      +   cell('bpm', num(s.p.bpm, 1), 'blue')
+      +   cell('spo2', num(s.p.spo2, 0), 'blue')
+      +   cell('confidence', st.confidence ?? null, CONF_COLOR[st.confidence] || '')
+      +   cell('mean_hr', num(h.meanHr, 1))
+      +   cell('rmssd', num(h.rmssd, 1))
+      +   cell('sdnn', num(h.sdnn, 1))
+      +   cell('pnn50', num(h.pnn50, 1))
+      +   cell('hrvScore', num(h.hrvScore, 1))
+      +   cell('beats', h.beats ?? null)
+      + '</div>'
+      + '<details><summary>完整 JSON</summary><pre>' + esc(s.json) + '</pre></details>'
+      + '</div>';
+  }).join('')
+  + '<button id="snapClear">清空全部快照</button>';
+}
+
+// 事件委派：快照是動態重繪的，不能在渲染時逐一綁定
+$('snapWrap').addEventListener('click', (e) => {
+  const dl = e.target.closest ? e.target.closest('.dl') : null;
+  if (dl) {
+    const s = snaps[+dl.dataset.i];
+    if (!s) return;
+    const pad = (n) => String(n).padStart(2, '0');
+    const d = s.at;
+    const name = 'max30102_result_'
+      + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '_'
+      + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '.json';
+    const url = URL.createObjectURL(new Blob([s.json], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    log('已下載 ' + name, 'g');
+    return;
+  }
+  if (e.target.id === 'snapClear') {
+    snaps.length = 0;
+    renderSnaps();
+    log('快照已清空', 'w');
+  }
+});
+
+// ── 繪圖 ─────────────────────────────────────────────────────────
+function draw() {
+  drawTrace($('cvDet'), det, '#58a6ff', $('capDet'), 'wave（帶通線）');
+  if ($('showRaw').checked) {
+    drawTrace($('cvRaw'), raw, '#d29922', $('capRaw'), 'raw_wave（帶 DC）');
+  }
+}
+
+function drawTrace(cv, data, color, capEl, label) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (w === 0 || h === 0) return;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+  }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  // 每秒一條縱格線
+  g.strokeStyle = '#1b2230';
+  g.lineWidth = 1;
+  const secPx = (w / CAP) * fs;
+  for (let x = w; x > 0; x -= secPx) {
+    g.beginPath(); g.moveTo(Math.round(x) + .5, 0); g.lineTo(Math.round(x) + .5, h); g.stroke();
+  }
+
+  if (data.length < 2) {
+    capEl.textContent = label + ' · 等待資料…';
+    return;
+  }
+
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < data.length; i++) {
+    const v = data[i];
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (!isFinite(lo) || !isFinite(hi)) { capEl.textContent = label + ' · 資料異常'; return; }
+  let span = hi - lo;
+  if (span < 1e-9) { span = 1; lo -= .5; }
+  const pad = span * 0.12;
+  lo -= pad; hi += pad; span = hi - lo;
+
+  // 中線
+  g.strokeStyle = '#242c38';
+  g.beginPath();
+  const yMid = Math.round(h - ((lo + hi) / 2 - lo) / span * h) + .5;
+  g.moveTo(0, yMid); g.lineTo(w, yMid); g.stroke();
+
+  // 波形：固定把整個 CAP 當成畫布寬度，所以資料是從右邊長出來的
+  g.strokeStyle = color;
+  g.lineWidth = 1.4;
+  g.beginPath();
+  const x0 = w - (data.length / CAP) * w;
+  const dx = w / CAP;
+  for (let i = 0; i < data.length; i++) {
+    const x = x0 + i * dx;
+    const y = h - ((data[i] - lo) / span) * h;
+    if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+  }
+  g.stroke();
+
+  const secs = (data.length / fs).toFixed(1);
+  capEl.textContent = label + ' · ' + data.length + ' 筆 / ' + secs + ' 秒 · '
+    + lo.toFixed(0) + ' ~ ' + hi.toFixed(0)
+    + ' · 絕對位置 ' + waveBase + '~' + (waveBase + data.length - 1);
+}
+
+window.addEventListener('resize', draw);
+draw();
+renderAgcTable();
+log('就緒。按「連線」開始。', 'g');
+</script>
+</body>
+</html>

@@ -39,10 +39,23 @@ class K2EngineFixed30 extends VitalsEngine {
   Max30102Config get config => core.config;
 
   @override
+  Max30102Agc get agc => core.agc;
+
+  @override
+  int? agcReadbackDue() => core.agcReadbackDue();
+
+  @override
+  void agcOnReadback(int reg, int value) {
+    _ledOut.addAll(core.agcOnReadback(reg, value));
+    _logAgc();
+  }
+
+  @override
   bool feedPacket(List<int> packet) {
     if (chipAsleep) return false;
     final r = core.feedData(packet);
     _absorbWave(r);
+    _afterFeed(r);
     if (r.computed != null) {
       pushVitals(); // 結果一出來立刻推,不等下一次計時
       return true;
@@ -55,6 +68,7 @@ class K2EngineFixed30 extends VitalsEngine {
   void reset() {
     core.reset();
     _clearWave();
+    _resetAgcLink();
   }
 
   /// init 成功 → 清結果、清中止狀態,開始新的量測。
@@ -66,6 +80,7 @@ class K2EngineFixed30 extends VitalsEngine {
     } else {
       core.dropMeasurement();
       _clearWave();
+      _resetAgcLink();
     }
   }
 
@@ -73,7 +88,9 @@ class K2EngineFixed30 extends VitalsEngine {
   ///   · `calcMode`     —— 'fixed30'
   ///   · `phase`        —— waiting / measuring / done / aborted
   ///   · `remainingSec` —— 倒數剩餘秒數(只有 measuring 時有值)
-  ///   · `abortReason`  —— 'fingerRemoved'(只有 aborted 時有值)
+  ///   · `abortReason`  —— 'fingerRemoved' / 'agcFailed'(只有 aborted 時有值;
+  ///                       agcFailed 的細節看 `agc.failReason`)
+  ///   · `agc`          —— AGC 區塊(0.0.0.12,見 [agcJson])
   @override
   Map<String, dynamic> vitalsJson() {
     final res = core.result;
@@ -83,6 +100,7 @@ class K2EngineFixed30 extends VitalsEngine {
       'phase': core.phase.name,
       'remainingSec': core.remainingSec,
       'abortReason': core.abortReason?.name,
+      'agc': agcJson(),
       // 關燈期間沒有光可以偵測手指 → 固定 false(v0.0.0.9 的修正,沿用)
       'fingerPresent': !chipAsleep && core.fingerPresent,
       'sqiOk': c?.sqiOk ?? false,

@@ -49,7 +49,9 @@ import '../k2_vitals_metrics.dart';
 /// [gap] / [sqiBad] 是**問題點**(哪裡出問題就標在哪裡),疊在 [normal] 之上:
 ///   · [gap]    RR 空洞 —— 有一拍沒通過考驗、補漏拍也沒補回(= `confidence` 的空洞條件)
 ///   · [sqiBad] SQI 沒過的輪次(相鄰的合併成一塊)
-enum K2HeadBand { dead, settle, orientWait, normal, tail, gap, sqiBad }
+///
+/// [agc] 是空轉之後、沉澱之前的 LED 電流自動調整(0.0.0.12):樣本同樣丟棄不用。
+enum K2HeadBand { dead, agc, settle, orientWait, normal, tail, gap, sqiBad }
 
 /// 一次 `view(N)` 的完整結果。
 typedef K2FixedView = ({
@@ -134,6 +136,10 @@ class K2FixedWindow extends ChangeNotifier {
   int _deadSamples = 0;
   int _settleSamples = 0;
 
+  /// 這次量測 AGC 階段丟掉的筆數(0.0.0.12)。在第一批輸出那一刻記下 ——
+  /// 那時 AGC 已經結束、數字已經定了;之後核心歸零會變回 0,不能每次都覆蓋。
+  int _agcSamples = 0;
+
   /// 實際收多少:窗最長 [_cap],但窗從「計入」才開始(前面還有判定期,最長到
   /// 逾時 10 秒),後面還要接後文 → 多留判定逾時 + 2 秒,窗才收得滿。
   int get _keep =>
@@ -158,6 +164,7 @@ class K2FixedWindow extends ChangeNotifier {
 
   /// 區塊邊界(存檔時一起寫下去,之後離線看圖才知道哪一段是哪一段)。
   int get deadSamples => _deadSamples;
+  int get agcSamples => _agcSamples;
   int get settleSamples => _settleSamples;
 
   /// 第一批輸出的長度 = 方向判定期被壓著、鎖定時一次吐出的那一段。
@@ -171,7 +178,7 @@ class K2FixedWindow extends ChangeNotifier {
   /// （實機一批約 10 筆 → 很接近 350;測試用 24 筆/批 → 336。）
   /// 既然 [_base] 就是核心親口說的第一筆輸出位置,直接用它最準。
   int get expectedPreSamples =>
-      _base >= 0 ? _base : _deadSamples + _settleSamples;
+      _base >= 0 ? _base : _deadSamples + _agcSamples + _settleSamples;
 
   // ══════════════════════════════════════════════════════════════
   // 進料
@@ -192,6 +199,7 @@ class K2FixedWindow extends ChangeNotifier {
     required int settleSamples,
     required int waveFirstAbs,
     required List<double> newIrWave,
+    int agcSamples = 0,
   }) {
     _cap = cap;
     _deadSamples = deadSamples;
@@ -218,6 +226,7 @@ class K2FixedWindow extends ChangeNotifier {
       if (_ir.isEmpty) {
         _base = firstAbs;
         _firstBatchLen = newIr.length;
+        _agcSamples = agcSamples;
       } else if (firstAbs != _base + _ir.length) {
         // 斷層。**不可以照 waveIr 那樣「清空並以新 firstAbs 重設」就算了** ——
         // 那裡是滾動窗,起點本來就會動;這裡的語意是「某個固定零點之後的前 N 秒」,
@@ -236,6 +245,7 @@ class K2FixedWindow extends ChangeNotifier {
           _waveBase = -1;
           _base = firstAbs;
           _firstBatchLen = newIr.length;
+          _agcSamples = agcSamples;
           _rebases++;
         }
       }
@@ -325,6 +335,7 @@ class K2FixedWindow extends ChangeNotifier {
     _lastEndAbs = -1;
     _lastAbs = -1;
     _firstBatchLen = 0;
+    _agcSamples = 0;
     _ended = false;
     _rebases = 0;
     _memoKey = null;
@@ -439,12 +450,17 @@ class K2FixedWindow extends ChangeNotifier {
 
     final bands = <({int from, int to, K2HeadBand kind})>[];
     if (preLen > 0) {
-      // 還原段的長度理論上 = 空轉 + 沉澱;若少了一截(緩衝不夠深)就按比例收尾,
+      // 還原段的長度理論上 = 空轉 + AGC + 沉澱;若少了一截(緩衝不夠深)就按比例收尾,
       // 寧可少畫一段,也不要畫一條對不上的分界線。
       final dead = _deadSamples < preLen ? _deadSamples : preLen;
+      final agcEnd =
+          dead + _agcSamples < preLen ? dead + _agcSamples : preLen;
       if (dead > 0) bands.add((from: 0, to: dead, kind: K2HeadBand.dead));
-      if (preLen > dead) {
-        bands.add((from: dead, to: preLen, kind: K2HeadBand.settle));
+      if (agcEnd > dead) {
+        bands.add((from: dead, to: agcEnd, kind: K2HeadBand.agc));
+      }
+      if (preLen > agcEnd) {
+        bands.add((from: agcEnd, to: preLen, kind: K2HeadBand.settle));
       }
     }
     final orientEnd = preLen + start; // = 計入

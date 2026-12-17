@@ -20,6 +20,7 @@ import 'package:flutter_libserialport/flutter_libserialport.dart';
 import '../../../shared/services/localization_service.dart';
 import '../../../shared/services/serial_port_manager.dart';
 import '../fixed30/k2_core_fixed30.dart';
+import '../k2_agc.dart';
 import '../k2_config.dart';
 import '../realtime/k2_core.dart';
 import '../k2_hrv_calculator.dart';
@@ -1281,12 +1282,20 @@ class _K2PageState extends State<K2Page> {
                   border: Border.all(color: Colors.amber.shade300),
                 ),
                 child: Text(
-                  trParams('k2_settling', {
-                    'dead': (_adapter.core.config.fingerDeadMs / 1000)
-                        .toStringAsFixed(1),
-                    'settle': (_adapter.core.config.settleSamples / 100)
-                        .toStringAsFixed(1),
-                  }),
+                  // AGC 調整中(0.0.0.12)也算「手指在、數值還沒出來」,講清楚在等什麼
+                  _adapter.agc.state == K2AgcState.adjusting
+                      ? trParams('k2_agc_adjusting_hint', {
+                          'lo': _adapter.agc.config.agcLoPct,
+                          'hi': _adapter.agc.config.agcHiPct,
+                          'sec': (_adapter.agc.config.agcTimeoutMs / 1000)
+                              .toStringAsFixed(0),
+                        })
+                      : trParams('k2_settling', {
+                          'dead': (_adapter.core.config.fingerDeadMs / 1000)
+                              .toStringAsFixed(1),
+                          'settle': (_adapter.core.config.settleSamples / 100)
+                              .toStringAsFixed(1),
+                        }),
                   style: TextStyle(fontSize: 11, color: Colors.amber.shade900),
                 ),
               ),
@@ -1515,10 +1524,12 @@ class _K2PageState extends State<K2Page> {
   ) {
     final pre = fw.preIr.length;
     final dead = fw.deadSamples < pre ? fw.deadSamples : pre;
+    final agcEnd = dead + fw.agcSamples < pre ? dead + fw.agcSamples : pre;
     final orientEnd = (pre + fw.firstBatchLen).clamp(pre, total);
     return [
       if (dead > 0) (from: 0, to: dead, kind: K2HeadBand.dead),
-      if (pre > dead) (from: dead, to: pre, kind: K2HeadBand.settle),
+      if (agcEnd > dead) (from: dead, to: agcEnd, kind: K2HeadBand.agc),
+      if (pre > agcEnd) (from: agcEnd, to: pre, kind: K2HeadBand.settle),
       if (orientEnd > pre)
         (from: pre, to: orientEnd, kind: K2HeadBand.orientWait),
       if (total > orientEnd)
@@ -1541,6 +1552,9 @@ class _K2PageState extends State<K2Page> {
             K2HeadBand.dead => trParams('k2_band_dead', {
               'sec': ((b.to - b.from) / 100).toStringAsFixed(1),
             }),
+            K2HeadBand.agc => trParams('k2_band_agc', {
+              'sec': ((b.to - b.from) / 100).toStringAsFixed(1),
+            }),
             K2HeadBand.settle => trParams('k2_band_settle', {
               'sec': ((b.to - b.from) / 100).toStringAsFixed(1),
             }),
@@ -1560,6 +1574,7 @@ class _K2PageState extends State<K2Page> {
           // 問題點比開頭那幾塊深,一眼就分得出「流程階段」與「出問題的地方」
           color: switch (b.kind) {
             K2HeadBand.dead => Colors.red.withValues(alpha: 0.14),
+            K2HeadBand.agc => Colors.teal.withValues(alpha: 0.14),
             K2HeadBand.settle => Colors.orange.withValues(alpha: 0.12),
             K2HeadBand.orientWait => Colors.blue.withValues(alpha: 0.10),
             K2HeadBand.normal => Colors.transparent,
@@ -2175,7 +2190,11 @@ class _K2PageState extends State<K2Page> {
       // 提示另起一行:值那一欄沒有 Flexible,長句子放在值裡會撐爆 215px 的側欄
       if (k.phase == K2Phase.aborted || k.phase == K2Phase.done)
         Text(
-          tr(k.phase == K2Phase.aborted ? 'k2_f30_abort_hint' : 'k2_f30_done_hint'),
+          tr(k.phase == K2Phase.done
+              ? 'k2_f30_done_hint'
+              : (k.abortReason == K2AbortReason.agcFailed
+                  ? 'k2_f30_abort_hint_agc'
+                  : 'k2_f30_abort_hint')),
           style: TextStyle(
             fontSize: 10,
             color: k.phase == K2Phase.aborted
@@ -2183,6 +2202,8 @@ class _K2PageState extends State<K2Page> {
                 : Colors.grey.shade600,
           ),
         ),
+      const Divider(height: 14),
+      ..._agcRows(),
       const Divider(height: 14),
       Text(
         tr('k2_f30_hrv_title'),
@@ -2217,6 +2238,84 @@ class _K2PageState extends State<K2Page> {
         style: TextStyle(fontSize: 10, color: Colors.grey.shade600),
       ),
     ]);
+  }
+
+  /// AGC 區塊(0.0.0.12):狀態、兩路電流、兩路 DC、失敗原因、韌體自救補寫次數。
+  /// 與 server 的 `agc` 區塊同一份來源(固定核心那一份 AGC,即時核心跟隨它)。
+  /// 值一律是固定長度的短字串(電流 `0x50 16.0mA`、DC `55.2 %`),放得進 215px 的側欄;
+  /// 標籤那一欄由 [_kv] 包 Flexible + 省略號。
+  List<Widget> _agcRows() {
+    final a = _adapter.agc;
+    final on = a.enabled;
+    String led(int v) =>
+        '0x${v.toRadixString(16).padLeft(2, '0')} ${(v * 0.2).toStringAsFixed(1)}mA';
+    String pct(double? p) => p == null ? '—' : '${p.toStringAsFixed(1)} %';
+    // 落在目標帶內不上色、帶外橘色 —— 一眼看出是哪一路沒調到
+    Color? pctColor(double? p) => (p == null ||
+            (p >= a.config.agcLoPct && p <= a.config.agcHiPct))
+        ? null
+        : Colors.orange.shade800;
+    final state = switch (a.state) {
+      K2AgcState.idle => tr('k2_agc_state_idle'),
+      K2AgcState.adjusting => tr('k2_agc_state_adjusting'),
+      K2AgcState.locked => tr('k2_agc_state_locked'),
+      K2AgcState.failed => tr('k2_agc_state_failed'),
+    };
+    return [
+      Text(
+        tr('k2_agc_title'),
+        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+      ),
+      Text(
+        on
+            ? trParams('k2_agc_target', {
+                'lo': a.config.agcLoPct,
+                'hi': a.config.agcHiPct,
+              })
+            : tr('k2_agc_off'),
+        style: TextStyle(fontSize: 10, color: Colors.grey.shade600),
+      ),
+      const SizedBox(height: 2),
+      _kv(
+        tr('k2_agc_state'),
+        state,
+        color: switch (a.state) {
+          K2AgcState.locked => Colors.green.shade700,
+          K2AgcState.failed => Colors.red.shade700,
+          K2AgcState.adjusting => Colors.orange.shade800,
+          K2AgcState.idle => null,
+        },
+        api: 'agc.state',
+      ),
+      _kv(tr('k2_agc_led_ir'), led(a.ledIr), api: 'agc.ledIr'),
+      _kv(tr('k2_agc_led_red'), led(a.ledRed), api: 'agc.ledRed'),
+      _kv(
+        tr('k2_agc_dc_ir'),
+        pct(a.dcIrPct),
+        color: pctColor(a.dcIrPct),
+        api: 'agc.dcIrPct',
+      ),
+      _kv(
+        tr('k2_agc_dc_red'),
+        pct(a.dcRedPct),
+        color: pctColor(a.dcRedPct),
+        api: 'agc.dcRedPct',
+      ),
+      if (a.failReason != null)
+        _kv(
+          tr('k2_agc_fail'),
+          a.failReason!.name,
+          color: Colors.red.shade700,
+          api: 'agc.failReason',
+        ),
+      if (a.fwRecoverCount > 0)
+        _kv(
+          tr('k2_agc_fw_recover'),
+          '${a.fwRecoverCount}',
+          color: Colors.orange.shade800,
+          api: 'agc.fwRecoverCount',
+        ),
+    ];
   }
 
   /// 側欄的一列:左標籤、右數值。

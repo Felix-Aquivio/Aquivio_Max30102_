@@ -103,6 +103,33 @@ class Max30102SettingLimits {
   static const double smoothFactorMin = 0.0;
   static const double smoothFactorMax = 1.0;
 
+  // ── AGC(0.0.0.12)───────────────────────────────────────────────────
+
+  /// 目標帶(佔滿刻度 %)。上限至少比下限大 [agcBandGapMin],否則永遠達不到「落在範圍內」。
+  static const int agcPctLo = 1;
+  static const int agcPctHi = 99;
+  static const int agcBandGapMin = 1;
+
+  /// 一次達標的長度(ms)。短於一批(100ms)等於每批都算一次達標;太長則遲遲鎖不住。
+  static const int agcWindowMsMin = 100;
+  static const int agcWindowMsMax = 2000;
+
+  /// 連續達標次數。
+  static const int agcHitsMin = 1;
+  static const int agcHitsMax = 10;
+
+  /// AGC 時限(ms)。
+  static const int agcTimeoutMsMin = 1000;
+  static const int agcTimeoutMsMax = 20000;
+
+  /// AGC 可用的電流(暫存器值)。**0x00 = 燈滅,不給 AGC 用;上限 0xFF 是暫存器本身的上限。**
+  static const int agcLedLo = 0x01;
+  static const int agcLedHi = 0xFF;
+
+  /// 鎖定後讀回暫存器的間隔(ms)。
+  static const int agcReadbackMsMin = 200;
+  static const int agcReadbackMsMax = 10000;
+
   // ══════════════════════════════════════════════════════════════════
   // ① enforce — 會改值
   // ══════════════════════════════════════════════════════════════════
@@ -169,6 +196,11 @@ class Max30102SettingLimits {
         fingerThresholdMax, (v) => c.fingerThreshold = v, ConfigSeverity.error,
         'IR 是 18-bit(最大 262143),門檻超過就永遠偵測不到手指,畫面一片空白。');
 
+    fixInt('fingerOffThresholdLocked', c.fingerOffThresholdLocked,
+        fingerThresholdMin, fingerThresholdMax,
+        (v) => c.fingerOffThresholdLocked = v, ConfigSeverity.error,
+        'IR 是 18-bit(最大 262143),AGC 鎖定後門檻超過它會立刻判成手指離開。');
+
     fixInt('dataHistoryMs', c.dataHistoryMs, dataHistoryMsMin, dataHistoryMsMax,
         (v) => c.dataHistoryMs = v, ConfigSeverity.error,
         '太小會讓 RR 池湊不到 HRV 暖機需要的 9 拍 → HRV 永遠是 null。');
@@ -202,6 +234,39 @@ class Max30102SettingLimits {
         smoothFactorMax, (v) => c.hrSmoothFactor = v, ConfigSeverity.warn,
         'EMA 係數超出 0~1 會發散(核心不用它,壞的是照抄的軟體)。');
 
+    // ── AGC ────────────────────────────────────────────────────────────
+    // 電流範圍先夾:任何 AGC 寫入都會再夾在 [agcLedMin, agcLedMax] 裡,
+    // 這裡保證那個範圍本身落在暫存器合法值 1~255 內(超出 255 轉 byte 會繞回 0x00 / 0x01)。
+    fixInt('agcLedMin', c.agcLedMin, agcLedLo, agcLedHi, (v) => c.agcLedMin = v,
+        ConfigSeverity.error,
+        '0x00 = 燈滅;超過 0xFF 轉成 byte 會繞回 0x00 / 0x01,量測當場報廢。');
+    fixInt('agcLedMax', c.agcLedMax, c.agcLedMin, agcLedHi,
+        (v) => c.agcLedMax = v, ConfigSeverity.error,
+        '必須介於 agcLedMin 與 0xFF 之間;超過 0xFF 轉成 byte 會繞回 0x00 / 0x01。');
+
+    fixInt('agcLoPct', c.agcLoPct, agcPctLo, agcPctHi - agcBandGapMin,
+        (v) => c.agcLoPct = v, ConfigSeverity.warn,
+        '目標帶要落在 1~99% 之間。');
+    fixInt('agcHiPct', c.agcHiPct, c.agcLoPct + agcBandGapMin, agcPctHi,
+        (v) => c.agcHiPct = v, ConfigSeverity.warn,
+        '必須大於 agcLoPct,否則永遠達不到「落在範圍內」→ 每次量測都 AGC 失敗。');
+    fixInt('agcAimPct', c.agcAimPct, c.agcLoPct, c.agcHiPct,
+        (v) => c.agcAimPct = v, ConfigSeverity.warn,
+        '瞄準點在目標帶外,按比例算出來的電流永遠落在帶外 → 一直重調到時限。');
+
+    fixInt('agcWindowMs', c.agcWindowMs, agcWindowMsMin, agcWindowMsMax,
+        (v) => c.agcWindowMs = v, ConfigSeverity.warn,
+        '太短等於每一批都算一次達標(跨不過脈搏起伏);太長則遲遲鎖不住。');
+    fixInt('agcHitsToLock', c.agcHitsToLock, agcHitsMin, agcHitsMax,
+        (v) => c.agcHitsToLock = v, ConfigSeverity.warn,
+        '<1 等於一進範圍就鎖定;太多則時限內鎖不住。');
+    fixInt('agcTimeoutMs', c.agcTimeoutMs, agcTimeoutMsMin, agcTimeoutMsMax,
+        (v) => c.agcTimeoutMs = v, ConfigSeverity.warn,
+        '太短來不及調;太長則訊號差的人要等很久才知道失敗。');
+    fixInt('agcReadbackMs', c.agcReadbackMs, agcReadbackMsMin, agcReadbackMsMax,
+        (v) => c.agcReadbackMs = v, ConfigSeverity.warn,
+        '太密會占用串口頻寬;太疏則韌體自救後要很久才補寫回去。');
+
     // computeEvery 的 setter 本身就會夾 [10, computeWindow];這裡再走一次
     // setter 讓它一定被正規化(例如直接改了 _computeEvery 之外的路徑)。
     final beforeEvery = c.computeEvery;
@@ -234,6 +299,17 @@ class Max30102SettingLimits {
     // 先用一份複製品跑 enforce,看看會被改到什麼 —— 原本那份不動。
     final copy = Max30102Config(
       fingerThreshold: c.fingerThreshold,
+      fingerOffThresholdLocked: c.fingerOffThresholdLocked,
+      agcEnabled: c.agcEnabled,
+      agcLoPct: c.agcLoPct,
+      agcHiPct: c.agcHiPct,
+      agcAimPct: c.agcAimPct,
+      agcWindowMs: c.agcWindowMs,
+      agcHitsToLock: c.agcHitsToLock,
+      agcTimeoutMs: c.agcTimeoutMs,
+      agcLedMin: c.agcLedMin,
+      agcLedMax: c.agcLedMax,
+      agcReadbackMs: c.agcReadbackMs,
       hrMin: c.hrMin,
       hrMax: c.hrMax,
       promRatio: c.promRatio,

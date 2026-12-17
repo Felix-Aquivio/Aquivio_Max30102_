@@ -36,10 +36,23 @@ class K2Engine extends VitalsEngine {
   /// 封包壞掉 / 不是資料回應 → 核心回 empty,這裡就什麼都不做。
   /// 晶片休眠中([chipAsleep])→ 整包丟棄。
   @override
+  Max30102Agc get agc => k2.agc;
+
+  @override
+  int? agcReadbackDue() => k2.agcReadbackDue();
+
+  @override
+  void agcOnReadback(int reg, int value) {
+    _ledOut.addAll(k2.agcOnReadback(reg, value));
+    _logAgc();
+  }
+
+  @override
   bool feedPacket(List<int> packet) {
     if (chipAsleep) return false;
     final r = k2.feedData(packet);
     _absorbWave(r);
+    _afterFeed(r);
 
     if (r.computed != null) {
       if (!_vitals.isClosed) _vitals.add(vitalsJson());
@@ -52,6 +65,7 @@ class K2Engine extends VitalsEngine {
   void reset() {
     k2.reset();
     _clearWave();
+    _resetAgcLink();
   }
 
   /// 晶片狀態變了 → 之前累積的波形與拍全部作廢(init / reset 都一樣)。
@@ -93,6 +107,9 @@ class K2Engine extends VitalsEngine {
       // 都還不會出來(心率照給)。'swapped' = 手上這片模組把兩顆 LED 裝反了,
       // **輸出已經由核心轉正**,這個欄位只是讓上層知道、可以記錄或警示。
       'channelOrient': (c?.orient ?? K2ChannelOrient.unknown).name,
+      // AGC 區塊(0.0.0.12,見 [agcJson])。即時模式沒有 phase / abortReason,
+      // AGC 失敗只看這裡:state = failed、數值全 null,直到手指離開。
+      'agc': agcJson(),
       'bpm': c?.bpm,
       'spo2': c?.spo2,
       'hrv': VitalsEngine._hrvJson(c?.hrv),
